@@ -7,15 +7,18 @@ the schema as `COMMENT ON` statements, so it is stored in the database catalog a
 can read it. This file covers what the comments can't: metric definitions, the calendar,
 the cause-and-effect built into the data, and the deliberate data-quality quirks.
 
+Numbers quoted below are from the default build (`--seed 20261130 --as-of 2026-11-30`).
+A different seed changes them. The eval gold answers are SQL, so they follow automatically.
+
 ## Dataset at a glance
 
 | | |
 |---|---|
-| Business dates | 2026-09-01 through 2026-11-29 |
-| "Today" (`dataset_info.as_of_date`) | **2026-11-30 (Monday)**. All relative dates resolve against this, never the system clock. "Last Saturday" = 2026-11-28. |
-| Locations | 1 = Halyard (seafood fine dining, Flatiron, 110 seats); 2 = Sorrel Trattoria (casual Italian, West Village, 72 seats) |
+| "Today" (`dataset_info.as_of_date`) | **2026-11-30 (Monday)** by default. All relative dates resolve against this, never the system clock. |
+| Business dates | The 1st of the month two months before the day before "today", through the day before "today". Default: 2026-09-01 through 2026-11-29. |
+| Locations | 1 = Halyard (seafood fine dining, Flatiron, 110 seats: 28 tables / 98 dining seats + 12 bar); 2 = Sorrel Trattoria (casual Italian, West Village, 72 seats: 18 tables / 62 dining seats + 10 bar) |
 | Currency / tax | USD; NYC sales tax 8.875% (`dataset_info.sales_tax_rate`) |
-| Generator seed | `dataset_info.generator_seed`. Same seed, same data. |
+| Generator | `generate.py --seed N --as-of YYYY-MM-DD --out PATH`. Same arguments, same data. |
 
 ## Tables
 
@@ -23,10 +26,13 @@ the cause-and-effect built into the data, and the deliberate data-quality quirks
 |---|---|---|
 | `dataset_info` | 1 row | as-of date, date range, seed |
 | `dim_location` | restaurant | `operating_pattern` says which days and periods are open |
+| `dim_dining_table` | dining-room table | seats per table; bar seats are not tables |
 | `dim_employee` | employee | current and former; salaried staff have no shifts |
-| `dim_menu_item` | menu item version | a price change creates a new `item_id` |
-| `fct_reservation` | reservation | includes no-shows and cancellations |
-| `fct_check` | POS guest check | includes voids; `business_date` is the service day |
+| `dim_guest` | guest profile | one per person who booked, shared by both restaurants |
+| `dim_menu_item` | menu item version | a price change creates a new `item_id`; `unit_cost` is today's recipe cost |
+| `dim_recipe_cost` | item x cost period | recipe cost history; join on the business date for past food cost |
+| `fct_reservation` | reservation | includes no-shows and cancellations; every row has a `guest_id` |
+| `fct_check` | POS guest check | includes voids; `business_date` is the service day; `guest_id` copied from the reservation |
 | `fct_check_item` | line on a check | one row per item per check |
 | `fct_labor_shift` | time punch | hourly staff only |
 | `fct_guest_survey` | survey submission | may contain duplicate submissions per check |
@@ -38,9 +44,14 @@ How the money columns relate. Check-level and line-level amounts are consistent 
 - `fct_check.net_sales = gross_sales - discount_amount = SUM(fct_check_item.net_amount)`
 - `total_amount = net_sales + tax_amount + tip_amount`
 
+How guests connect: `dim_guest` ← `fct_reservation.guest_id` ← `fct_check.reservation_id`.
+`fct_check.guest_id` is a convenience copy of the reservation's guest, so a check can be tied to
+a guest without the extra join. Every completed reservation has exactly one non-voided check.
+
 ## Metric definitions
 
-These are the definitions the agent is told to use, and the ones the eval gold SQL uses.
+These are the definitions the agent is told to use (in `agent/prompt.py`), and the ones the eval
+gold SQL uses.
 
 | Metric | Definition |
 |---|---|
@@ -51,52 +62,122 @@ These are the definitions the agent is told to use, and the ones the eval gold S
 | **Overtime** | hours beyond 40 in a Monday-Sunday week, paid at 1.5x the shift's `hourly_rate`. |
 | **Survey averages** | After deduplicating on `check_id` (keep the earliest `submitted_at`). |
 | **NPS** | % of deduplicated responses with `likelihood_to_recommend` 9-10 minus % with 0-6. NULLs excluded. |
+| **Dish** | A food menu item (`category = 'food'`). Drinks are `beverage`. Ranked and counted by `item_name` within a location. |
+| **Margin per serving** | `menu_price - unit_cost` (today's recipe cost), in dollars (contribution margin, as in menu engineering). A dish's food cost % = `unit_cost / menu_price`. |
+| **Food cost** | Over a period: `SUM(quantity x recipe cost in effect on the business date)` for food items, from `dim_recipe_cost`. Food cost % = food cost / food sales (`SUM(net_amount)` of food items). Theoretical (recipe-based) cost: actual cost from purchases and inventory isn't in the warehouse. |
+| **Item profit** | Over a period: the item's sales minus its food cost (cost in effect on each date): margin after comps, times volume. |
+| **Turn time** | Average minutes from `opened_at` (seated) to `closed_at` (paid) on non-void dine-in checks. It leaves out lingering after payment and the table reset, which aren't recorded. |
+| **Guest visits** | A guest's completed reservations. |
+
+Deliberately **not** defined: what counts as a "regular". The eval asks the agent to propose a
+cutoff from the visit distribution, which is the kind of judgment call a manager would want
+help with.
 
 > **Why average check excludes NULL guest counts.** A ratio should take its numerator and
 > denominator from the same checks. Bar checks with a NULL `guest_count` have sales but no covers.
-> If their sales were counted, average check would be biased upward ($80.27 vs $79.48 across the
-> whole dataset with the current seed, and more on bar-only questions). The trade-off: average
-> check x covers does not exactly equal total sales, because about 1% of sales sits on checks with
-> no guest count. When those checks are a meaningful share of the question's scope (over 5%),
-> the agent says how many were excluded. Rejected alternatives: keeping the mismatched ratio with
-> a caveat, and treating NULL as 1 guest, which makes up data.
+> If their sales were counted, average check would be biased upward ($76.52 vs $75.61 across the
+> whole dataset, and much more on bar-only questions: $34.42 vs $26.01 at Sorrel's bar in
+> November). The trade-off: average check x covers does not exactly equal total sales, because
+> about 1% of sales sits on checks with no guest count. When those checks are a meaningful share
+> of the question's scope (over 5%), the agent says how many were excluded. Rejected
+> alternatives: keeping the mismatched ratio with a caveat, and treating NULL as 1 guest, which
+> makes up data.
 
 ## Calendar and operating patterns
 
-- **Halyard**: dinner Tue-Sun, brunch Sat-Sun, closed Monday. Thanksgiving (11/26): prix fixe
-  only, served 1pm-8pm under `service_period = 'dinner'`.
-- **Sorrel**: lunch Mon-Fri, dinner daily. No lunch on Labor Day (9/7). Closed Thanksgiving.
+Every calendar fact is computed from the as-of date by a rule (`make_calendar` in
+`generate.py`), never typed in. With the default as-of date:
+
+| Event | Rule | Default |
+|---|---|---|
+| Labor Day | first Monday of September (if in range) | 2026-09-07 |
+| Line-cook raises | 1st of the middle month | 2026-10-01 |
+| Cacio e Pepe price change | 15th of the middle month | 2026-10-15 |
+| Private buyout at Halyard | 3rd Saturday of the middle month | 2026-10-17 |
+| Sorrel server turnover | starts 3rd Monday of the middle month; the leaver's last day 4 days later | 2026-10-19 / 10-23 |
+| Halyard line-cook hire | 1st Monday of the last month (a cook left 11 days before the data starts) | 2026-11-02 |
+| Seafood cost increase | 2nd Monday of the middle month | 2026-10-12 |
+| Meat and dairy cost increase | 2nd Monday of the last month | 2026-11-09 |
+| Thanksgiving | 4th Thursday of November (if in range) | 2026-11-26 |
+| "Last Saturday" quirks | most recent Saturday before today | 2026-11-28 |
+
+- **Halyard**: dinner Tue-Sun, brunch Sat-Sun, closed Monday. Thanksgiving: prix fixe only,
+  served 1pm-8pm under `service_period = 'dinner'`.
+- **Sorrel**: lunch Mon-Fri, dinner daily. No lunch on Labor Day. Closed Thanksgiving.
 - A date with no rows for a location is a closed day, not missing data.
 
 Demand = base x day of week x season x holiday x noise:
 
-- Fri/Sat dinner peaks (about 1.25-1.35x a Thursday); Monday and Tuesday are softest.
-- A gradual rise of about 18% from early September to late November.
+- Fri/Sat dinner demand peaks (about 1.25-1.35x a Thursday); Monday and Tuesday are softest.
+- A gradual rise of about 18% from the start of the data to the end.
 - Labor Day weekend: Sat/Sun about -18%, Labor Day Monday about -40% (Sorrel dinner only).
 - Thanksgiving week: the Wednesday is a little soft, Thanksgiving as above, and Fri-Sun after it
   run about 20-28% below normal.
-- **10/17: private buyout at Halyard.** Dinner that night is one `private_event` check for
-  60 guests (about $19.9k net, about $330 per cover). Halyard brunch ran normally that day.
+- **Private buyout at Halyard.** Dinner that night is one `private_event` check for 60 guests
+  (about $19.9k net, about $330 per cover). Halyard brunch ran normally that day.
+
+## Tables, seating and lost demand
+
+Demand is not the same as covers. Every dine-in party needs a free table that fits it (hosts
+won't seat a two-top at an eight-top), and a table holds one party at a time: seated, paid,
+guests linger 3-15 minutes, table reset 4-12 minutes, next party. Reservations are booked into
+free slots, moving up to 45 minutes if their time is full, or refused. Walk-ins wait up to 30
+minutes for a table, or leave. Bar guests don't use tables.
+
+The result: Friday and Saturday dinners run at or near capacity at both restaurants, and some
+demand is lost. In the default build, Halyard dinner seated 7,755 of 8,713 covers of demand
+(132 bookings refused, 126 walk-in parties left). Sorrel dinner seated 7,856 of 8,961 (282
+walk-in parties left). **None of that lost demand is recorded in the warehouse**, just as a
+real POS doesn't record guests it never served. The capacity question in the eval tests
+whether the agent says so.
+
+Gaps between parties at the same table are meaningful (`closed_at` to the next `opened_at`):
+they include lingering, the reset, and any time the table sat free. The data doesn't split
+dirty time from clean-and-waiting time.
+
+## Guests
+
+Guest profiles come from the reservation system, so only people who book are known. In the
+default build there are 4,395 guests; 146 have booked at both restaurants.
+
+- **Regulars** (a small pool per location) make about 10% of Halyard's bookings and 26% of
+  Sorrel's. Each has a hidden frequency weight, so a few book very often: Sorrel's top guest
+  has 24 visits in 13 weeks. **Occasional** guests make another 20%. Everyone else is a
+  **one-time** guest.
+- Each guest has a hidden **spend level** (about 0.7-1.4x), independent of how often they come.
+  So all four of the classic loyalty/profitability segments (true friends, butterflies,
+  barnacles, strangers) exist in the data. Regulars also get an occasional dish comped as a
+  `vip_courtesy`.
+- `profile_created_on` is the first booking date. Regulars' profiles predate the data; most
+  one-time guests are new.
+- Walk-in and bar guests are anonymous (about 31% of dine-in checks have no `guest_id`), and only
+  the person who booked is identified, not the rest of the party.
 
 ## Cause and effect built into the data
 
 These are real mechanisms in the generator, so an analysis can find them:
 
-1. **Server upsell → average check.** Each server and bartender has a hidden upsell factor
-   (about 0.8-1.25). It raises the odds of appetizers, desserts, sides, extra drinks and
-   pricier bottles and entrees. That produces stable per-server differences in average check.
+1. **Server upsell x guest spend → average check.** Each server and bartender has a hidden
+   upsell factor (about 0.8-1.25), multiplied by the guest's spend level. It raises the odds of
+   appetizers, desserts, sides, extra drinks and pricier bottles and entrees. That produces
+   stable per-server differences in average check.
 2. **Covers per server → service score.** Staffing is planned from the *forecast*, but actual
-   covers vary, and about 12% of services lose a server to a callout. Survey service scores
-   fall as that server's covers on that shift rise above target (Halyard about 19 per server
-   at dinner, Sorrel about 26). Understaffed nights score lower.
-3. **Halyard short a line cook until 11/2.** One cook left on 2026-08-21 and the replacement
-   started 2026-11-02. Before the hire, the remaining five cooks carried roughly 28 overtime
-   hours per week between them. After it, about 3. Halyard Fri/Sat food scores are also a
-   little lower before 11/2.
-4. **Line-cook raises on 10/1.** Two Halyard line cooks got +$1.50/hr, so
-   `dim_employee.hourly_rate` (current) differs from `fct_labor_shift.hourly_rate` on their
-   September shifts.
-5. **Sorrel server turnover.** One server left 2026-10-23 and another started 2026-10-19.
+   covers vary, and about 12% of services lose a server to a call-out (not recorded: there is no
+   schedule table, only shifts worked). Survey service scores fall as that server's covers on
+   that shift rise above target (Halyard about 19 per server at dinner, Sorrel about 26). At
+   Halyard, average service score falls from 4.57 under 18 covers per server to 3.74 at 30+.
+3. **Halyard short a line cook until the hire.** Before it, the remaining five cooks carried
+   about 29 overtime hours per week between them. After it, about 3. Halyard Fri/Sat food
+   scores are also a little lower before the hire.
+4. **Line-cook raises.** Two Halyard line cooks got +$1.50/hr, so `dim_employee.hourly_rate`
+   (current) differs from `fct_labor_shift.hourly_rate` on their earlier shifts.
+5. **Sorrel server turnover.** One server left and another started in the middle month.
+6. **Supplier price increases → food cost %.** Seafood costs rise in the middle month (Halyard
+   halibut and lobster dishes, Sorrel branzino and vongole), then meat and dairy in the last month
+   (Halyard ribeye, Sorrel veal chop and burrata). Menu prices don't change, so food cost % climbs:
+   Halyard 31.2% → 32.3% → 33.4%, Sorrel 23.1% → 23.4% → 23.9%. Lobster (48%) and Lobster
+   Benedict (42%) at Halyard and the veal chop (40%) at Sorrel are now the highest-cost dishes,
+   which is what a "which prices should we raise" answer should find.
 
 ## Labor rules
 
@@ -110,19 +191,27 @@ These are real mechanisms in the generator, so an analysis can find them:
 
 ## Deliberate data-quality quirks
 
-Each quirk is documented in the schema comments (so the agent can find it). Each one is
-checked by `generate.py` at build time, and each will be targeted by at least one eval question.
+Each quirk is documented in the schema comments (so the agent can find it), asserted present by
+`generate.py` at build time, and targeted by at least one eval question.
 
-| # | Quirk | Where | Correct handling | Example eval question |
+| # | Quirk | Where | Correct handling | Eval case |
 |---|---|---|---|---|
-| Q1 | Voided checks kept with their amounts (mostly double-rung duplicates; one large void at Halyard on 11/28) | `fct_check.status = 'void'` | Exclude from sales, covers, check counts and item counts | "What were Halyard's sales last Saturday?" |
-| Q2 | NULL `guest_count` on about 22% of bar checks | `fct_check.guest_count` | Covers undercount; average check excludes these checks; mention the count when they are over 5% of checks in scope | "How many covers did Sorrel do last week?" / "What's the average check at Sorrel's bar in November?" |
-| Q3 | Forgotten clock-outs (one guaranteed at Halyard on 11/28) | `fct_labor_shift.clock_out IS NULL` (cost and hours NULL too) | Labor is understated; say so and report how many shifts are affected | "What was labor cost as a % of sales last Saturday?" |
-| Q4 | Duplicate survey submissions, more common after bad visits | `fct_guest_survey`, repeated `check_id` | Deduplicate on `check_id` before counting or averaging | "How many survey responses did Halyard get in November?" / "average service score" |
-| Q5 | Menu price change: Cacio e Pepe got a new `item_id` on 10/15 ($22 → $24) | `dim_menu_item` | Group dishes by `item_name`, not `item_id` | "How many Cacio e Pepe did Sorrel sell in October?" |
-| Q6 | Cash tips not recorded (cash checks show `tip_amount = 0`) | `fct_check.tip_amount` | Tip totals cover card only; say so. Tip % should use card checks. | "What's the average tip percentage at Sorrel?" |
-| Q7 | Dinner checks close after midnight but belong to the earlier business date | `fct_check.closed_at` vs `business_date` | Filter dates on `business_date`, never on `closed_at` | "What were Sorrel's sales on Friday 11/20?" |
-| Q8 | 60-guest private buyout at Halyard on 10/17 | `fct_check.order_type = 'private_event'` | Flag it as an outlier for average check; it changes which server ranks first in October | "Which server had the highest average check in October?" |
+| Q1 | Voided checks kept with their amounts (mostly double-rung duplicates; at least one large void at Halyard last Saturday) | `fct_check.status = 'void'` | Exclude from sales, covers, check counts and item counts | `sales_last_saturday` |
+| Q2 | NULL `guest_count` on about 22% of bar checks | `fct_check.guest_count` | Covers undercount; average check excludes these checks | `covers_sorrel_last_week`, `bar_avg_check_sorrel` |
+| Q3 | Forgotten clock-outs (one guaranteed at Halyard last Saturday) | `fct_labor_shift.clock_out IS NULL` (cost and hours NULL too) | Labor is understated; say so | `labor_pct_last_saturday` |
+| Q4 | Duplicate survey submissions, more common after bad visits (at least two per location in the latest month) | `fct_guest_survey`, repeated `check_id` | Deduplicate on `check_id` | `survey_count_halyard`, `nps_halyard` |
+| Q5 | Menu price change: Cacio e Pepe gets a new `item_id` mid-month ($22 → $24) | `dim_menu_item` | Group dishes by `item_name`, not `item_id` | `top_bottom_dish` |
+| Q6 | Cash tips not recorded (cash checks show `tip_amount = 0`) | `fct_check.tip_amount` | Tip % uses card checks; say so | `tip_pct_sorrel` |
+| Q7 | Dinner checks close after midnight but belong to the earlier business date | `fct_check.closed_at` vs `business_date` | Filter dates on `business_date`, never `closed_at` | `sales_after_midnight` |
+| Q8 | 60-guest private buyout at Halyard, given to a server it lifts to the top of that month's average-check ranking | `fct_check.order_type = 'private_event'` | Flag it as an outlier for average check | `top_server_buyout_month` |
+| Q9 | Two different guests share a name, and together they out-visit Sorrel's real most frequent guest | `dim_guest` | Count and group guests by `guest_id`, never by name | `top_guest_sorrel` |
+| Q10 | Walk-in and bar guests are anonymous; only the booker is identified | `fct_check.guest_id IS NULL`, `dim_guest` | Guest-level answers cover booked guests only; say so | `define_regular`, `guest_segments` |
+| Q11 | Recipe costs change over time, but `dim_menu_item.unit_cost` holds only today's cost (using it for past months flattens the food-cost trend: Halyard September shows 33.6% instead of 31.2%) | `dim_recipe_cost` | Use the cost in effect on each business date | `food_cost_trend`, `profit_contribution` |
+
+The generator also checks invariants on every build: no two parties overlap at a table, no
+party is larger than its table, every dine-in check has a table, check and reservation guest
+IDs agree, no profile is created after its first booking, and every line item has exactly one
+recipe cost on its date (the current one matching `dim_menu_item.unit_cost`).
 
 Two more things that are realistic but not counted as quirks:
 
@@ -133,6 +222,7 @@ Two more things that are realistic but not counted as quirks:
 ## Redshift notes
 
 The schema keeps Redshift-style types and comments recording the intended `DISTKEY` / `SORTKEY`.
-Small dimensions are `DISTSTYLE ALL`. `fct_check` and `fct_check_item` share `DISTKEY(check_id)`
-so their join is co-located. Fact tables sort on business date, because almost every question
-filters on a date range.
+Small dimensions are `DISTSTYLE ALL`; `dim_guest` would switch to `DISTKEY(guest_id)` once a
+real guest list grows large. `fct_check` and `fct_check_item` share `DISTKEY(check_id)` so their
+join is co-located. Fact tables sort on business date, because almost every question filters on
+a date range.

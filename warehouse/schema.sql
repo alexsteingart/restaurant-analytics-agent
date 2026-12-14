@@ -33,6 +33,16 @@ CREATE TABLE dim_location (
 );
 COMMENT ON TABLE dim_location IS 'One row per restaurant.';
 COMMENT ON COLUMN dim_location.operating_pattern IS 'Regular service days and periods. Days not listed are closed, so missing dates in fact tables are expected, not data gaps.';
+COMMENT ON COLUMN dim_location.seats IS 'Total seats: dining-room tables (dim_dining_table) plus bar seats.';
+
+-- Redshift: DISTSTYLE ALL
+CREATE TABLE dim_dining_table (
+    location_id       INTEGER NOT NULL REFERENCES dim_location(location_id),
+    table_number      INTEGER NOT NULL,
+    seats             INTEGER NOT NULL,
+    PRIMARY KEY (location_id, table_number)
+);
+COMMENT ON TABLE dim_dining_table IS 'Dining-room tables at each restaurant (bar seats are not tables). Join fct_check on (location_id, table_number). A table seats one party at a time.';
 
 -- Redshift: DISTSTYLE ALL
 CREATE TABLE dim_employee (
@@ -56,6 +66,16 @@ COMMENT ON COLUMN dim_employee.pay_type IS 'hourly | salary. hourly_rate is NULL
 COMMENT ON COLUMN dim_employee.hourly_rate IS 'Current base rate. Tipped roles (server, bartender) are paid a tipped cash wage. Use fct_labor_shift.hourly_rate for the rate actually paid on a shift.';
 COMMENT ON COLUMN dim_employee.termination_date IS 'NULL if still employed.';
 
+-- Redshift: DISTSTYLE ALL while small; DISTKEY(guest_id) once the guest list grows large
+CREATE TABLE dim_guest (
+    guest_id            INTEGER PRIMARY KEY,
+    first_name          VARCHAR NOT NULL,
+    last_name           VARCHAR NOT NULL,
+    profile_created_on  DATE    NOT NULL
+);
+COMMENT ON TABLE dim_guest IS 'Guest profiles from the reservation system, one per person, shared by both restaurants. Includes every guest with at least one reservation in the data window. Guests are only known when they book: walk-in and bar guests have no profile, and only the person who booked is identified, not the rest of the party. Names are not unique (two different guests can share a name), so count and group guests by guest_id.';
+COMMENT ON COLUMN dim_guest.profile_created_on IS 'Date the guest first booked with the group. Can be years before data_start_date, but visits before data_start_date are not in this warehouse.';
+
 -- Redshift: DISTSTYLE ALL
 CREATE TABLE dim_menu_item (
     item_id           INTEGER PRIMARY KEY,
@@ -72,15 +92,28 @@ CREATE TABLE dim_menu_item (
 COMMENT ON TABLE dim_menu_item IS 'Menu items by location. A price change creates a new item_id with the same item_name, so count or sum dishes by item_name (and location), not item_id.';
 COMMENT ON COLUMN dim_menu_item.category IS 'food | beverage | event';
 COMMENT ON COLUMN dim_menu_item.subcategory IS 'food: appetizer, entree, pasta, pizza, sandwich, side, dessert, prix_fixe. beverage: wine_glass, wine_bottle, cocktail, beer, non_alcoholic. event: private_event.';
-COMMENT ON COLUMN dim_menu_item.unit_cost IS 'Estimated ingredient / product cost per unit, for cost-of-goods questions.';
+COMMENT ON COLUMN dim_menu_item.unit_cost IS 'Recipe cost per serving as of today (ingredients / product only). Costs change when supplier prices change, so for food cost or profit over a past period use the cost in effect on each business date from dim_recipe_cost.';
 COMMENT ON COLUMN dim_menu_item.service_periods IS 'Comma-separated service periods the item is offered in, e.g. "brunch,dinner".';
 COMMENT ON COLUMN dim_menu_item.active_from IS 'First date on the menu; NULL means before the dataset starts.';
 COMMENT ON COLUMN dim_menu_item.active_to IS 'Last date on the menu; NULL means still active.';
+
+-- Redshift: DISTSTYLE ALL
+CREATE TABLE dim_recipe_cost (
+    item_id           INTEGER NOT NULL REFERENCES dim_menu_item(item_id),
+    effective_from    DATE NOT NULL,
+    effective_to      DATE,
+    unit_cost         DECIMAL(8,2) NOT NULL,
+    PRIMARY KEY (item_id, effective_from)
+);
+COMMENT ON TABLE dim_recipe_cost IS 'History of each menu item''s recipe cost per serving (from the costing system, updated when supplier prices change). One row per item per cost period; the periods for an item don''t overlap. Join on item_id with business_date BETWEEN effective_from AND coalesce(effective_to, DATE ''9999-12-31''). This is theoretical cost (recipe x current ingredient prices); actual food cost from purchases and inventory counts is not in this warehouse.';
+COMMENT ON COLUMN dim_recipe_cost.effective_from IS 'First business date this cost applies. History starts with the dataset, so the earliest row for an item may begin on the first data date.';
+COMMENT ON COLUMN dim_recipe_cost.effective_to IS 'Last business date this cost applies; NULL means it is the current cost (equal to dim_menu_item.unit_cost).';
 
 -- Redshift: DISTKEY(location_id) SORTKEY(reservation_date)
 CREATE TABLE fct_reservation (
     reservation_id    INTEGER PRIMARY KEY,
     location_id       INTEGER   NOT NULL REFERENCES dim_location(location_id),
+    guest_id          INTEGER   NOT NULL REFERENCES dim_guest(guest_id),
     reservation_date  DATE      NOT NULL,
     reservation_at    TIMESTAMP NOT NULL,
     service_period    VARCHAR   NOT NULL,
@@ -90,7 +123,9 @@ CREATE TABLE fct_reservation (
     booked_at         TIMESTAMP NOT NULL,
     covers_seated     INTEGER   NOT NULL
 );
-COMMENT ON TABLE fct_reservation IS 'Reservations, including no-shows and cancellations. Walk-in guests have no reservation row; use fct_check.guest_count for covers actually served.';
+COMMENT ON TABLE fct_reservation IS 'Reservations, including no-shows and cancellations. Walk-in guests have no reservation row; use fct_check.guest_count for covers actually served. Requests that could not be booked (no table free) and walk-ins who left without being seated are not recorded anywhere.';
+COMMENT ON COLUMN fct_reservation.guest_id IS 'Guest who made the booking. Join to dim_guest.';
+COMMENT ON COLUMN fct_reservation.reservation_at IS 'Booked arrival time. Guests may arrive a few minutes late; the actual seating time is fct_check.opened_at.';
 COMMENT ON COLUMN fct_reservation.party_size IS 'Party size as booked. Can differ from covers_seated when the party arrives short or with extra guests.';
 COMMENT ON COLUMN fct_reservation.status IS 'completed | no_show | cancelled';
 COMMENT ON COLUMN fct_reservation.source IS 'online | phone | concierge | private_event';
@@ -107,6 +142,7 @@ CREATE TABLE fct_check (
     server_id         INTEGER   NOT NULL REFERENCES dim_employee(employee_id),
     guest_count       INTEGER,
     reservation_id    INTEGER REFERENCES fct_reservation(reservation_id),
+    guest_id          INTEGER REFERENCES dim_guest(guest_id),
     opened_at         TIMESTAMP NOT NULL,
     closed_at         TIMESTAMP NOT NULL,
     status            VARCHAR   NOT NULL,
@@ -124,7 +160,11 @@ COMMENT ON COLUMN fct_check.service_period IS 'lunch | brunch | dinner';
 COMMENT ON COLUMN fct_check.order_type IS 'dine_in | bar | private_event';
 COMMENT ON COLUMN fct_check.server_id IS 'Employee who owned the check (a server, or a bartender for bar checks). Join to dim_employee.employee_id.';
 COMMENT ON COLUMN fct_check.guest_count IS 'Covers on the check. Sometimes NULL on bar checks when the bartender skipped the guest-count prompt.';
+COMMENT ON COLUMN fct_check.table_number IS 'Dining-room table; join dim_dining_table on (location_id, table_number). NULL for bar and private-event checks.';
 COMMENT ON COLUMN fct_check.reservation_id IS 'NULL for walk-ins and bar guests.';
+COMMENT ON COLUMN fct_check.guest_id IS 'Guest who booked, copied from the reservation. NULL for walk-ins, bar checks and voided checks: those guests are not identified.';
+COMMENT ON COLUMN fct_check.opened_at IS 'When the check was opened. For dine-in checks this is when the party was seated.';
+COMMENT ON COLUMN fct_check.closed_at IS 'When the check was paid. Guests may stay a while after paying and the table is then cleared and reset; neither is recorded, so the time from closed_at to the next opened_at on the same table includes lingering, bussing and time the table sat free.';
 COMMENT ON COLUMN fct_check.status IS 'closed | void';
 COMMENT ON COLUMN fct_check.payment_method IS 'card | cash. NULL on voided checks.';
 COMMENT ON COLUMN fct_check.gross_sales IS 'Sum of item prices before comps and discounts, excluding tax and tip.';
