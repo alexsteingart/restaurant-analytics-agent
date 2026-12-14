@@ -36,6 +36,8 @@ class Result:
     turns: int = 0
     usage: dict = field(default_factory=lambda: dict(input=0, output=0, cache_read=0, cache_write=0))
     model: str = config.MODEL
+    served_models: list[str] = field(default_factory=list)  # response.model for every turn
+    transcript: list[dict] = field(default_factory=list)    # system/user/assistant/tool_call/tool_result turns
 
     @property
     def cost_usd(self) -> float:
@@ -66,9 +68,17 @@ class Agent:
         self.effort, self.model = effort, model
 
     def ask(self, question: str, on_step=None) -> Result:
-        result = Result(question=question, answer="", status="answered", model=self.model)
-        messages = [{"role": "user", "content": question}]
+        result = Result(question=question, answer="", status="answered", model=self.model,
+                        transcript=[{"role": "system", "content": self.system},
+                                    {"role": "user", "content": question}])
+        try:
+            return self._loop(result, on_step)
+        except anthropic.APIError as e:
+            e.partial_result = result  # so a caller can still count the tokens already billed
+            raise
 
+    def _loop(self, result: Result, on_step) -> Result:
+        messages = [{"role": "user", "content": result.question}]
         for turn in range(1, config.MAX_TURNS + 1):
             response = self.client.beta.messages.create(
                 model=self.model,
@@ -85,9 +95,11 @@ class Agent:
             result.turns = turn
             self._add_usage(result, response.usage)
             result.model = response.model
-            for block in response.content:
-                if block.type == "thinking" and block.thinking:
-                    result.thinking.append(block.thinking)
+            result.served_models.append(response.model)
+            thinking = "\n\n".join(b.thinking for b in response.content if b.type == "thinking" and b.thinking)
+            if thinking:
+                result.thinking.append(thinking)
+            self._record(result, response, thinking)
 
             if response.stop_reason == "refusal":
                 result.status = "refused"
@@ -112,6 +124,8 @@ class Agent:
                 out, ms = timed(self.wh.call, tu.name, tu.input)
                 step = Step(tool=tu.name, input=dict(tu.input), output=out.content, is_error=out.is_error, ms=ms)
                 result.steps.append(step)
+                result.transcript.append({"role": "tool_result", "name": tu.name,
+                                          "content": ("ERROR: " if out.is_error else "") + out.content})
                 if on_step:
                     on_step(step)
                 tool_results.append({"type": "tool_result", "tool_use_id": tu.id,
@@ -123,6 +137,23 @@ class Agent:
         result.answer = (f"I couldn't finish this within {config.MAX_TURNS} steps, so I'm not going "
                          "to give you a number I haven't checked. Try asking a narrower question.")
         return result
+
+    @staticmethod
+    def _record(result: Result, response, thinking: str) -> None:
+        """Append this response to the trace: thinking rides on the first turn it preceded."""
+        pending = thinking or None
+        for block in response.content:
+            if block.type == "text" and block.text.strip():
+                result.transcript.append({"role": "assistant", "content": block.text.strip(),
+                                          **({"thinking": pending} if pending else {})})
+                pending = None
+            elif block.type == "tool_use":
+                result.transcript.append({"role": "tool_call", "name": block.name,
+                                          "content": json.dumps(block.input, indent=2),
+                                          **({"thinking": pending} if pending else {})})
+                pending = None
+        if pending:  # thinking with no visible output (e.g. a refusal)
+            result.transcript.append({"role": "assistant", "content": "", "thinking": pending})
 
     @staticmethod
     def _add_usage(result: Result, usage) -> None:
