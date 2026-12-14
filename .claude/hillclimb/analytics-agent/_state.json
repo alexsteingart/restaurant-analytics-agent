@@ -1,0 +1,62 @@
+{
+  "flow": "analytics-agent",
+  "metrics": [
+    {
+      "id": "pass",
+      "label": "Pass",
+      "kind": "binary"
+    },
+    {
+      "id": "values_ok",
+      "label": "Numbers right",
+      "kind": "binary"
+    },
+    {
+      "id": "checks_ok",
+      "label": "Behaviors OK",
+      "kind": "binary"
+    }
+  ],
+  "perf_fields": [
+    {
+      "id": "latency_s",
+      "label": "Latency",
+      "unit": "s"
+    },
+    {
+      "id": "tool_calls",
+      "label": "Tool calls"
+    },
+    {
+      "id": "sql_errors",
+      "label": "SQL errors"
+    }
+  ],
+  "harness_paths": [
+    "agent/config.py",
+    "agent/core.py",
+    "agent/prompt.py",
+    "agent/tools.py",
+    "evals/cases.py",
+    "evals/cases.toml",
+    "evals/grading.py",
+    "evals/judge.py",
+    "warehouse/schema.sql",
+    "warehouse/generate.py"
+  ],
+  "prices": {
+    "claude-opus-5-5": {
+      "in": 4.0,
+      "out": 20.0
+    },
+    "claude-sonnet-5-5": {
+      "in": 2.0,
+      "out": 10.0
+    },
+    "claude-haiku-5-5": {
+      "in": 0.1,
+      "out": 0.5
+    }
+  },
+  "harness_sha": "94c1adf82ce8a55c7ce0a39e8af3c65d90b1173bb999c749fb8fb712d639d957"
+}
