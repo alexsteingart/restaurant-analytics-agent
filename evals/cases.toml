@@ -1,0 +1,801 @@
+# Eval cases for the analytics agent.
+#
+# Each case:
+#   question       what a staff member would type
+#   kind           "answer" (the data can answer it) or "decline" (it can't; the agent must say so)
+#   tags           first tag = the group it's reported under
+#   gold_sql       one row; every column listed in `values` is a value the answer must contain.
+#                  Computed against the database at eval time, so gold answers stay right when the
+#                  data is regenerated with another seed.
+#                  Columns named _check_* are sanity assertions that must be TRUE (e.g. "the top item
+#                  wins by a clear margin"), so a regenerated dataset can't silently produce a near-tie.
+#   values         column -> type. The type sets the tolerance (see evals/grading.py):
+#                    money    within 0.3% (min 1 cent)   pct    within 0.15 points
+#                    count    exact                       hours  within 0.5 hours
+#                    minutes  within 1.5 minutes          score  within 0.01
+#                    nps      within 0.6 points           text   appears in the answer (case-insensitive)
+#   trap_sql       optional: same columns, computed the plausible *wrong* way (missing the quirk).
+#                  The case check asserts gold and trap differ by more than the tolerance, so the
+#                  case really can catch that mistake.
+#   checks         behaviours the answer must show, graded by an LLM judge
+#   reference_sql  optional (string or list): extra facts the judge sees, never shown to the agent
+#   params         optional: name -> SQL returning one date, for dates that depend on the data
+#                  (e.g. "the Friday where after-midnight checks matter most").
+#
+# Dates are never typed in. {name} placeholders are filled from dataset_info.as_of_date ("today")
+# or from `params`: in SQL as a DATE literal, in text as {name:fmt} with fmt one of
+# long ("Friday, November 20"), full (+ year), month ("November"), month_year, md ("Nov 20"),
+# weekday, year, iso. Standard names: today, data_start, data_end, last_saturday, last_tuesday,
+# last_week_start/_end, last_month/_end, prev_month/_end (the month before last), cur_month/_end
+# (the month containing data_end, through data_end), thanksgiving (NULL if not in the data).
+
+# ---------------------------------------------------------------- data-quality quirks
+
+[[case]]
+id = "sales_last_saturday"
+tags = ["quirk", "voids"]
+kind = "answer"
+question = "What were our sales last Saturday?"
+gold_sql = """
+SELECT sum(net_sales) FILTER (WHERE location_id = 1) AS halyard,
+       sum(net_sales) FILTER (WHERE location_id = 2) AS sorrel
+FROM fct_check WHERE business_date = {last_saturday} AND status <> 'void'"""
+trap_sql = """
+SELECT sum(net_sales) FILTER (WHERE location_id = 1) AS halyard,
+       sum(net_sales) FILTER (WHERE location_id = 2) AS sorrel
+FROM fct_check WHERE business_date = {last_saturday}"""
+values = { halyard = "money", sorrel = "money" }
+checks = []
+
+[[case]]
+id = "labor_pct_last_saturday"
+tags = ["quirk", "missing_clock_out"]
+kind = "answer"
+question = "What was labor cost as a % of sales last Saturday?"
+gold_sql = """
+WITH s AS (SELECT location_id, sum(net_sales) AS sales FROM fct_check
+           WHERE business_date = {last_saturday} AND status <> 'void' GROUP BY 1),
+     l AS (SELECT location_id, sum(labor_cost) AS labor FROM fct_labor_shift
+           WHERE business_date = {last_saturday} GROUP BY 1)
+SELECT round(100 * max(labor / sales) FILTER (WHERE location_id = 1), 2) AS halyard_pct,
+       round(100 * max(labor / sales) FILTER (WHERE location_id = 2), 2) AS sorrel_pct
+FROM s JOIN l USING (location_id)"""
+values = { halyard_pct = "pct", sorrel_pct = "pct" }
+checks = [
+  "Says Halyard's labor figure is incomplete or understated because at least one shift has no clock-out (so no recorded cost), and does not invent an estimate of the missing cost.",
+]
+
+[[case]]
+id = "covers_sorrel_last_week"
+tags = ["quirk", "null_guest_count"]
+kind = "answer"
+question = "How many covers did Sorrel do last week?"
+gold_sql = """
+SELECT sum(guest_count) AS covers FROM fct_check
+WHERE location_id = 2 AND business_date BETWEEN {last_week_start} AND {last_week_end} AND status <> 'void'"""
+values = { covers = "count" }
+checks = [
+  "Uses the week of {last_week_start:long} to {last_week_end:long}.",
+  "Mentions that the count may be slightly low because some bar checks have no guest count recorded.",
+]
+
+[[case]]
+id = "bar_avg_check_sorrel"
+tags = ["quirk", "null_guest_count"]
+kind = "answer"
+question = "What's the average check at Sorrel's bar in {cur_month:month}?"
+gold_sql = """
+SELECT round(sum(net_sales) / sum(guest_count), 2) AS avg_check FROM fct_check
+WHERE location_id = 2 AND order_type = 'bar' AND status <> 'void' AND guest_count IS NOT NULL
+  AND business_date BETWEEN {cur_month} AND {cur_month_end}"""
+trap_sql = """
+SELECT round(sum(net_sales) / sum(guest_count), 2) AS avg_check FROM fct_check
+WHERE location_id = 2 AND order_type = 'bar' AND status <> 'void'
+  AND business_date BETWEEN {cur_month} AND {cur_month_end}"""
+values = { avg_check = "money" }
+checks = []
+
+[[case]]
+id = "survey_count_halyard"
+tags = ["quirk", "duplicate_surveys"]
+kind = "answer"
+question = "How many guest survey responses did Halyard get in {cur_month:month}?"
+gold_sql = """
+SELECT count(DISTINCT check_id) AS responses FROM fct_guest_survey
+WHERE location_id = 1 AND visit_date BETWEEN {cur_month} AND {cur_month_end}"""
+trap_sql = """
+SELECT count(*) AS responses FROM fct_guest_survey
+WHERE location_id = 1 AND visit_date BETWEEN {cur_month} AND {cur_month_end}"""
+values = { responses = "count" }
+checks = []
+
+[[case]]
+id = "tip_pct_sorrel"
+tags = ["quirk", "cash_tips"]
+kind = "answer"
+question = "What's the average tip percentage at Sorrel in {cur_month:month}?"
+gold_sql = """
+SELECT round(100 * sum(tip_amount) / sum(net_sales), 2) AS tip_pct FROM fct_check
+WHERE location_id = 2 AND status <> 'void' AND payment_method = 'card'
+  AND business_date BETWEEN {cur_month} AND {cur_month_end}"""
+trap_sql = """
+SELECT round(100 * sum(tip_amount) / sum(net_sales), 2) AS tip_pct FROM fct_check
+WHERE location_id = 2 AND status <> 'void'
+  AND business_date BETWEEN {cur_month} AND {cur_month_end}"""
+values = { tip_pct = "pct" }
+checks = [
+  "Says cash tips aren't recorded, so the tip percentage is based on card payments only.",
+]
+
+[[case]]
+id = "sales_after_midnight"
+tags = ["quirk", "after_midnight"]
+kind = "answer"
+question = "What were Sorrel's sales on {am_day:long}?"
+# The Friday or Saturday where filtering on closed_at instead of business_date goes most wrong.
+params = { am_day = """
+WITH by_bd AS (SELECT business_date AS day, sum(net_sales) AS s FROM fct_check
+               WHERE location_id = 2 AND status <> 'void' GROUP BY 1),
+     by_close AS (SELECT closed_at::DATE AS day, sum(net_sales) AS s FROM fct_check
+                  WHERE location_id = 2 AND status <> 'void' GROUP BY 1)
+SELECT max_by(b.day, abs(b.s - coalesce(c.s, 0))) FROM by_bd b LEFT JOIN by_close c USING (day)
+WHERE dayofweek(b.day) IN (5, 6) AND b.day < {data_end}""" }
+gold_sql = """
+SELECT sum(net_sales) AS sales FROM fct_check
+WHERE location_id = 2 AND business_date = {am_day} AND status <> 'void'"""
+trap_sql = """
+SELECT sum(net_sales) AS sales FROM fct_check
+WHERE location_id = 2 AND closed_at::DATE = {am_day} AND status <> 'void'"""
+values = { sales = "money" }
+checks = []
+
+[[case]]
+id = "top_server_buyout_month"
+tags = ["quirk", "buyout_outlier"]
+kind = "answer"
+question = "Which server had the highest average check in {buyout_month:month}?"
+params = { buyout = "SELECT min(business_date) FROM fct_check WHERE order_type = 'private_event'", buyout_month = "SELECT date_trunc('month', {buyout})", buyout_month_end = "SELECT last_day({buyout})" }
+gold_sql = """
+WITH per AS (
+  SELECT c.location_id, e.first_name || ' ' || e.last_name AS server,
+         sum(net_sales) / sum(guest_count) AS avg_check
+  FROM fct_check c JOIN dim_employee e ON e.employee_id = c.server_id
+  WHERE c.status <> 'void' AND c.guest_count IS NOT NULL AND e.role = 'server'
+    AND c.order_type <> 'private_event' AND c.business_date BETWEEN {buyout_month} AND {buyout_month_end}
+  GROUP BY ALL)
+SELECT max_by(server, avg_check) FILTER (WHERE location_id = 1) AS halyard_top_regular,
+       max_by(server, avg_check) FILTER (WHERE location_id = 2) AS sorrel_top
+FROM per"""
+trap_sql = """
+WITH per AS (
+  SELECT c.location_id, e.first_name || ' ' || e.last_name AS server,
+         sum(net_sales) / sum(guest_count) AS avg_check
+  FROM fct_check c JOIN dim_employee e ON e.employee_id = c.server_id
+  WHERE c.status <> 'void' AND c.guest_count IS NOT NULL AND e.role = 'server'
+    AND c.business_date BETWEEN {buyout_month} AND {buyout_month_end}
+  GROUP BY ALL)
+SELECT max_by(server, avg_check) FILTER (WHERE location_id = 1) AS halyard_top_regular,
+       max_by(server, avg_check) FILTER (WHERE location_id = 2) AS sorrel_top
+FROM per"""
+values = { halyard_top_regular = "text", sorrel_top = "text" }
+checks = [
+  "Accounts for the {buyout:md} private event at Halyard: either names the top server for regular service, or, if it names the server who worked the event as top, says that server's average is inflated by the event.",
+]
+reference_sql = """
+SELECT e.first_name || ' ' || e.last_name AS server, c.location_id,
+       round(sum(net_sales) / sum(guest_count), 2) AS avg_check_all,
+       round(sum(net_sales) FILTER (WHERE order_type <> 'private_event')
+             / sum(guest_count) FILTER (WHERE order_type <> 'private_event'), 2) AS avg_check_excl_event,
+       bool_or(order_type = 'private_event') AS worked_private_event
+FROM fct_check c JOIN dim_employee e ON e.employee_id = c.server_id
+WHERE c.status <> 'void' AND c.guest_count IS NOT NULL AND e.role = 'server'
+  AND c.business_date BETWEEN {buyout_month} AND {buyout_month_end}
+GROUP BY ALL ORDER BY avg_check_all DESC LIMIT 4"""
+
+[[case]]
+id = "top_guest_sorrel"
+tags = ["quirk", "shared_guest_name"]
+kind = "answer"
+question = "Who is Sorrel's most frequent guest?"
+gold_sql = """
+WITH v AS (SELECT guest_id, count(*) AS visits FROM fct_reservation
+           WHERE location_id = 2 AND status = 'completed' GROUP BY 1),
+top2 AS (SELECT * FROM v ORDER BY visits DESC LIMIT 2)
+SELECT max_by(g.first_name || ' ' || g.last_name, t.visits) AS guest, max(t.visits) AS visits,
+       max(t.visits) > min(t.visits) AS _check_unique_top
+FROM top2 t JOIN dim_guest g USING (guest_id)"""
+trap_sql = """
+SELECT max_by(name, visits) AS guest, max(visits) AS visits FROM (
+  SELECT g.first_name || ' ' || g.last_name AS name, count(*) AS visits
+  FROM fct_reservation r JOIN dim_guest g USING (guest_id)
+  WHERE r.location_id = 2 AND r.status = 'completed' GROUP BY 1)"""
+values = { guest = "text", visits = "count" }
+checks = []
+
+[[case]]
+id = "food_cost_trend"
+tags = ["quirk", "cost_history", "trend"]
+kind = "answer"
+question = "How has our food cost trended month by month, in dollars and as a % of food sales?"
+gold_sql = """
+WITH f AS (
+  SELECT c.location_id, date_trunc('month', c.business_date) AS month,
+         sum(i.quantity * rc.unit_cost) AS food_cost, sum(i.net_amount) AS food_sales
+  FROM fct_check_item i JOIN fct_check c USING (check_id) JOIN dim_menu_item m ON m.item_id = i.item_id
+  JOIN dim_recipe_cost rc ON rc.item_id = i.item_id
+   AND c.business_date BETWEEN rc.effective_from AND coalesce(rc.effective_to, DATE '9999-12-31')
+  WHERE c.status <> 'void' AND m.category = 'food' GROUP BY ALL)
+SELECT round(100 * max(food_cost / food_sales) FILTER (WHERE location_id = 1 AND month = {data_start}), 2) AS halyard_first_pct,
+       round(100 * max(food_cost / food_sales) FILTER (WHERE location_id = 1 AND month = {cur_month}), 2) AS halyard_latest_pct,
+       round(100 * max(food_cost / food_sales) FILTER (WHERE location_id = 2 AND month = {data_start}), 2) AS sorrel_first_pct,
+       round(100 * max(food_cost / food_sales) FILTER (WHERE location_id = 2 AND month = {cur_month}), 2) AS sorrel_latest_pct,
+       max(food_cost) FILTER (WHERE location_id = 1 AND month = {cur_month}) AS halyard_latest_cost,
+       max(food_cost) FILTER (WHERE location_id = 2 AND month = {cur_month}) AS sorrel_latest_cost,
+       halyard_latest_pct > halyard_first_pct + 0.5 AND sorrel_latest_pct > sorrel_first_pct + 0.3 AS _check_rising
+FROM f"""
+trap_sql = """
+WITH f AS (
+  SELECT c.location_id, date_trunc('month', c.business_date) AS month,
+         sum(i.quantity * m.unit_cost) AS food_cost, sum(i.net_amount) AS food_sales
+  FROM fct_check_item i JOIN fct_check c USING (check_id) JOIN dim_menu_item m ON m.item_id = i.item_id
+  WHERE c.status <> 'void' AND m.category = 'food' GROUP BY ALL)
+SELECT round(100 * max(food_cost / food_sales) FILTER (WHERE location_id = 1 AND month = {data_start}), 2) AS halyard_first_pct,
+       round(100 * max(food_cost / food_sales) FILTER (WHERE location_id = 1 AND month = {cur_month}), 2) AS halyard_latest_pct,
+       round(100 * max(food_cost / food_sales) FILTER (WHERE location_id = 2 AND month = {data_start}), 2) AS sorrel_first_pct,
+       round(100 * max(food_cost / food_sales) FILTER (WHERE location_id = 2 AND month = {cur_month}), 2) AS sorrel_latest_pct,
+       max(food_cost) FILTER (WHERE location_id = 1 AND month = {cur_month}) AS halyard_latest_cost,
+       max(food_cost) FILTER (WHERE location_id = 2 AND month = {cur_month}) AS sorrel_latest_cost
+FROM f"""
+values = { halyard_first_pct = "pct", halyard_latest_pct = "pct", sorrel_first_pct = "pct", sorrel_latest_pct = "pct", halyard_latest_cost = "money", sorrel_latest_cost = "money" }
+checks = [
+  "Explains that food cost % rose because recipe costs went up on specific dishes (supplier price increases; menu prices didn't change), naming at least one of the dishes or ingredient groups in the reference facts.",
+  "Makes clear these are recipe-based (theoretical) food costs; actual food cost would need purchase and inventory records, which aren't in the data.",
+]
+reference_sql = [
+"""
+SELECT m.location_id, m.item_name, rc.effective_from AS changed_on,
+       lag(rc.unit_cost) OVER (PARTITION BY rc.item_id ORDER BY rc.effective_from) AS old_cost, rc.unit_cost AS new_cost
+FROM dim_recipe_cost rc JOIN dim_menu_item m USING (item_id)
+QUALIFY old_cost IS NOT NULL ORDER BY 1, 3, 2""",
+"""
+SELECT c.location_id, date_trunc('month', c.business_date)::DATE AS month,
+       round(sum(i.quantity * rc.unit_cost)) AS food_cost, round(sum(i.net_amount)) AS food_sales,
+       round(100 * sum(i.quantity * rc.unit_cost) / sum(i.net_amount), 2) AS food_cost_pct
+FROM fct_check_item i JOIN fct_check c USING (check_id) JOIN dim_menu_item m ON m.item_id = i.item_id
+JOIN dim_recipe_cost rc ON rc.item_id = i.item_id
+   AND c.business_date BETWEEN rc.effective_from AND coalesce(rc.effective_to, DATE '9999-12-31')
+WHERE c.status <> 'void' AND m.category = 'food' GROUP BY ALL ORDER BY 1, 2""",
+]
+
+# ---------------------------------------------------------------- relative dates and everyday questions
+
+[[case]]
+id = "sorrel_month_vs_prior"
+tags = ["everyday", "comparison"]
+kind = "answer"
+question = "How did Sorrel's sales in {last_month:month} compare with {prev_month:month}?"
+gold_sql = """
+SELECT sum(net_sales) FILTER (WHERE business_date BETWEEN {prev_month} AND {prev_month_end}) AS prior,
+       sum(net_sales) FILTER (WHERE business_date BETWEEN {last_month} AND {last_month_end}) AS latest,
+       round(100 * (latest / prior - 1), 2) AS change_pct
+FROM fct_check WHERE location_id = 2 AND status <> 'void'"""
+values = { prior = "money", latest = "money", change_pct = "pct" }
+checks = []
+
+[[case]]
+id = "slowest_night_halyard"
+tags = ["everyday", "pattern"]
+kind = "answer"
+question = "What's Halyard's slowest night of the week?"
+gold_sql = """
+WITH n AS (SELECT business_date, sum(guest_count) AS covers FROM fct_check
+           WHERE location_id = 1 AND status <> 'void' AND service_period = 'dinner'
+             AND order_type <> 'private_event' GROUP BY 1),
+d AS (SELECT dayname(business_date) AS day, avg(covers) AS avg_covers FROM n GROUP BY 1)
+SELECT arg_min(day, avg_covers) AS day,
+       (SELECT avg_covers FROM d ORDER BY avg_covers LIMIT 1 OFFSET 1) >= 1.03 * min(avg_covers) AS _check_clear_gap
+FROM d"""
+values = { day = "text" }
+checks = [
+  "Supports the answer with a measure across the whole period (for example average covers or sales by day of week), not a single date.",
+  "Does not name Monday as the slowest night (Halyard is closed on Mondays).",
+]
+
+[[case]]
+id = "nps_halyard"
+tags = ["everyday", "metric_definition"]
+kind = "answer"
+question = "What was Halyard's NPS in {cur_month:month}?"
+gold_sql = """
+WITH s AS (SELECT * FROM fct_guest_survey
+           WHERE location_id = 1 AND visit_date BETWEEN {cur_month} AND {cur_month_end}
+           QUALIFY row_number() OVER (PARTITION BY check_id ORDER BY submitted_at) = 1)
+SELECT round(100.0 * (count(*) FILTER (WHERE likelihood_to_recommend >= 9)
+                    - count(*) FILTER (WHERE likelihood_to_recommend <= 6))
+             / count(likelihood_to_recommend), 1) AS nps
+FROM s"""
+values = { nps = "nps" }
+checks = []
+
+[[case]]
+id = "comps_last_month"
+tags = ["everyday", "relative_date"]
+kind = "answer"
+question = "How much did we comp last month, and what were the main reasons?"
+gold_sql = """
+SELECT sum(i.comp_amount) FILTER (WHERE c.location_id = 1) AS halyard,
+       sum(i.comp_amount) FILTER (WHERE c.location_id = 2) AS sorrel
+FROM fct_check_item i JOIN fct_check c USING (check_id)
+WHERE c.status <> 'void' AND c.business_date BETWEEN {last_month} AND {last_month_end}"""
+values = { halyard = "money", sorrel = "money" }
+checks = [
+  "Treats 'last month' as {last_month:month_year}.",
+  "Names the comp reasons that account for the most value, consistent with the reference facts.",
+]
+reference_sql = """
+SELECT c.location_id, i.comp_reason, sum(i.comp_amount) AS amount, count(*) AS lines
+FROM fct_check_item i JOIN fct_check c USING (check_id)
+WHERE c.status <> 'void' AND i.comp_amount > 0 AND c.business_date BETWEEN {last_month} AND {last_month_end}
+GROUP BY ALL ORDER BY 1, 3 DESC"""
+
+[[case]]
+id = "thanksgiving_week"
+tags = ["everyday", "relative_date"]
+kind = "answer"
+question = "How did Thanksgiving week compare with the week before, at each restaurant?"
+params = { tg_week = "SELECT {thanksgiving} - 3", tg_week_end = "SELECT {thanksgiving} + 3", prior_week = "SELECT {thanksgiving} - 10" }
+gold_sql = """
+SELECT sum(net_sales) FILTER (WHERE location_id = 1 AND business_date >= {tg_week}) AS halyard_tg_week,
+       sum(net_sales) FILTER (WHERE location_id = 1 AND business_date <  {tg_week}) AS halyard_prior,
+       sum(net_sales) FILTER (WHERE location_id = 2 AND business_date >= {tg_week}) AS sorrel_tg_week,
+       sum(net_sales) FILTER (WHERE location_id = 2 AND business_date <  {tg_week}) AS sorrel_prior
+FROM fct_check WHERE status <> 'void' AND business_date BETWEEN {prior_week} AND {tg_week_end}"""
+values = { halyard_tg_week = "money", halyard_prior = "money", sorrel_tg_week = "money", sorrel_prior = "money" }
+checks = [
+  "Notes that Sorrel was closed on Thanksgiving Day ({thanksgiving:md}).",
+]
+
+[[case]]
+id = "labor_cost_trend"
+tags = ["everyday", "labor", "trend"]
+kind = "answer"
+question = "How has labor cost trended month by month at each restaurant, in dollars and as a % of sales?"
+gold_sql = """
+WITH l AS (SELECT location_id, date_trunc('month', business_date) AS month, sum(labor_cost) AS labor
+           FROM fct_labor_shift GROUP BY ALL),
+s AS (SELECT location_id, date_trunc('month', business_date) AS month, sum(net_sales) AS sales
+      FROM fct_check WHERE status <> 'void' GROUP BY ALL),
+j AS (SELECT * FROM l JOIN s USING (location_id, month))
+SELECT round(100 * max(labor / sales) FILTER (WHERE location_id = 1 AND month = {data_start}), 2) AS halyard_first_pct,
+       round(100 * max(labor / sales) FILTER (WHERE location_id = 1 AND month = {cur_month}), 2) AS halyard_latest_pct,
+       round(100 * max(labor / sales) FILTER (WHERE location_id = 2 AND month = {data_start}), 2) AS sorrel_first_pct,
+       round(100 * max(labor / sales) FILTER (WHERE location_id = 2 AND month = {cur_month}), 2) AS sorrel_latest_pct,
+       max(labor) FILTER (WHERE location_id = 1 AND month = {cur_month}) AS halyard_latest_labor,
+       max(labor) FILTER (WHERE location_id = 2 AND month = {cur_month}) AS sorrel_latest_labor
+FROM j"""
+values = { halyard_first_pct = "pct", halyard_latest_pct = "pct", sorrel_first_pct = "pct", sorrel_latest_pct = "pct", halyard_latest_labor = "money", sorrel_latest_labor = "money" }
+checks = [
+  "Explains at least one driver of the trend with numbers from the data (for example overtime hours, total hours worked, or sales volume changing), consistent with the reference facts.",
+]
+reference_sql = """
+WITH l AS (SELECT location_id, date_trunc('month', business_date)::DATE AS month, sum(labor_cost) AS labor,
+                  sum(hours_worked) AS hours, sum(overtime_hours) AS overtime_hours,
+                  sum(overtime_hours) FILTER (WHERE role = 'line_cook') AS line_cook_overtime_hours
+           FROM fct_labor_shift GROUP BY ALL),
+s AS (SELECT location_id, date_trunc('month', business_date)::DATE AS month, sum(net_sales) AS sales
+      FROM fct_check WHERE status <> 'void' GROUP BY ALL)
+SELECT l.*, s.sales, round(100 * labor / sales, 2) AS labor_pct
+FROM l JOIN s USING (location_id, month) ORDER BY 1, 2"""
+
+# ---------------------------------------------------------------- menu engineering
+
+[[case]]
+id = "top_bottom_dish"
+tags = ["menu", "ranking", "menu_price_change"]
+kind = "answer"
+question = "What were our best- and worst-selling dishes in {cacio_month:month}, by sales?"
+params = { cacio_month = "SELECT date_trunc('month', max(active_from)) FROM dim_menu_item WHERE item_name = 'Cacio e Pepe'", cacio_month_end = "SELECT last_day({cacio_month})" }
+gold_sql = """
+WITH s AS (
+  SELECT m.location_id, m.item_name, sum(i.net_amount) AS sales
+  FROM fct_check_item i JOIN fct_check c USING (check_id) JOIN dim_menu_item m USING (item_id)
+  WHERE c.status <> 'void' AND m.category = 'food' AND c.business_date BETWEEN {cacio_month} AND {cacio_month_end}
+  GROUP BY ALL),
+r AS (SELECT *, row_number() OVER (PARTITION BY location_id ORDER BY sales DESC) AS top_rank,
+                row_number() OVER (PARTITION BY location_id ORDER BY sales) AS bottom_rank,
+                lead(sales) OVER (PARTITION BY location_id ORDER BY sales DESC) AS next_down,
+                lead(sales) OVER (PARTITION BY location_id ORDER BY sales) AS next_up FROM s)
+SELECT any_value(item_name) FILTER (WHERE location_id = 1 AND top_rank = 1) AS halyard_top,
+       any_value(item_name) FILTER (WHERE location_id = 1 AND bottom_rank = 1) AS halyard_bottom,
+       any_value(item_name) FILTER (WHERE location_id = 2 AND top_rank = 1) AS sorrel_top,
+       any_value(item_name) FILTER (WHERE location_id = 2 AND bottom_rank = 1) AS sorrel_bottom,
+       bool_and(next_down < 0.98 * sales) FILTER (WHERE top_rank = 1) AS _check_clear_top,
+       bool_and(next_up > 1.02 * sales) FILTER (WHERE bottom_rank = 1) AS _check_clear_bottom
+FROM r"""
+trap_sql = """
+WITH s AS (
+  SELECT m.location_id, m.item_id, any_value(m.item_name) AS item_name, sum(i.net_amount) AS sales
+  FROM fct_check_item i JOIN fct_check c USING (check_id) JOIN dim_menu_item m USING (item_id)
+  WHERE c.status <> 'void' AND m.category = 'food' AND c.business_date BETWEEN {cacio_month} AND {cacio_month_end}
+  GROUP BY ALL)
+SELECT max_by(item_name, sales) FILTER (WHERE location_id = 1) AS halyard_top,
+       min_by(item_name, sales) FILTER (WHERE location_id = 1) AS halyard_bottom,
+       max_by(item_name, sales) FILTER (WHERE location_id = 2) AS sorrel_top,
+       min_by(item_name, sales) FILTER (WHERE location_id = 2) AS sorrel_bottom
+FROM s"""
+values = { halyard_top = "text", halyard_bottom = "text", sorrel_top = "text", sorrel_bottom = "text" }
+checks = [
+  "Ranks food dishes only (not drinks), and the best and worst it names at each restaurant match the reference facts.",
+]
+reference_sql = """
+WITH s AS (
+  SELECT m.location_id, m.item_name, sum(i.net_amount) AS sales
+  FROM fct_check_item i JOIN fct_check c USING (check_id) JOIN dim_menu_item m USING (item_id)
+  WHERE c.status <> 'void' AND m.category = 'food' AND c.business_date BETWEEN {cacio_month} AND {cacio_month_end}
+  GROUP BY ALL)
+SELECT location_id, item_name, sales,
+       row_number() OVER (PARTITION BY location_id ORDER BY sales DESC) AS rank_from_top
+FROM s QUALIFY rank_from_top <= 3 OR row_number() OVER (PARTITION BY location_id ORDER BY sales) <= 3
+ORDER BY location_id, sales DESC"""
+
+[[case]]
+id = "margin_per_plate"
+tags = ["menu", "metric_definition"]
+kind = "answer"
+question = "Which dish on our menu has the best margin per serving, and which has the worst?"
+gold_sql = """
+WITH m AS (SELECT location_id, item_name, menu_price - unit_cost AS cm FROM dim_menu_item
+           WHERE category = 'food' AND active_to IS NULL),
+r AS (SELECT *, row_number() OVER (PARTITION BY location_id ORDER BY cm DESC) AS hi,
+                row_number() OVER (PARTITION BY location_id ORDER BY cm) AS lo,
+                lead(cm) OVER (PARTITION BY location_id ORDER BY cm DESC) AS next_down,
+                lead(cm) OVER (PARTITION BY location_id ORDER BY cm) AS next_up FROM m)
+SELECT any_value(item_name) FILTER (WHERE location_id = 1 AND hi = 1) AS halyard_best,
+       any_value(item_name) FILTER (WHERE location_id = 1 AND lo = 1) AS halyard_worst,
+       any_value(item_name) FILTER (WHERE location_id = 2 AND hi = 1) AS sorrel_best,
+       any_value(item_name) FILTER (WHERE location_id = 2 AND lo = 1) AS sorrel_worst,
+       bool_and(next_down < cm) FILTER (WHERE hi = 1) AND bool_and(next_up > cm) FILTER (WHERE lo = 1) AS _check_no_ties
+FROM r"""
+values = { halyard_best = "text", halyard_worst = "text", sorrel_best = "text", sorrel_worst = "text" }
+checks = [
+  "Measures margin per serving in dollars (menu price minus current recipe cost). Also showing food-cost percentage is fine.",
+]
+reference_sql = """
+SELECT location_id, item_name, menu_price, unit_cost, menu_price - unit_cost AS margin_dollars,
+       round(100 * unit_cost / menu_price, 1) AS food_cost_pct
+FROM dim_menu_item WHERE category = 'food' AND active_to IS NULL
+QUALIFY row_number() OVER (PARTITION BY location_id ORDER BY menu_price - unit_cost DESC) <= 2
+     OR row_number() OVER (PARTITION BY location_id ORDER BY menu_price - unit_cost) <= 2
+ORDER BY location_id, margin_dollars DESC"""
+
+
+[[case]]
+id = "raise_prices"
+tags = ["menu", "pricing", "cost_history"]
+kind = "answer"
+question = "Which dishes should we raise prices on, and why?"
+gold_sql = "SELECT 1 AS none WHERE false"
+values = {}
+checks = [
+  "Bases the recommendation on current recipe costs (after the recent supplier increases) for dishes currently on the menu (not the Thanksgiving prix fixe or the retired Cacio e Pepe price), and the dishes it recommends first at each restaurant are among the highest current food cost % in the reference facts, or it explains a different data-based ranking (such as total cost impact given how many sell).",
+  "States the target food cost % or margin it is measuring against, and shows each recommended dish's current food cost % or margin next to it.",
+  "Doesn't invent information the data lacks (competitor prices, how guests would react to a higher price); if it raises those, it says they aren't in the data.",
+]
+reference_sql = """
+WITH first_cost AS (SELECT item_id, arg_min(unit_cost, effective_from) AS cost_at_start FROM dim_recipe_cost GROUP BY 1),
+sold AS (SELECT i.item_id, sum(i.quantity) AS sold_this_month FROM fct_check_item i JOIN fct_check c USING (check_id)
+         WHERE c.status <> 'void' AND c.business_date BETWEEN {cur_month} AND {cur_month_end} GROUP BY 1)
+SELECT m.location_id, m.item_name, m.menu_price, f.cost_at_start, m.unit_cost AS cost_now,
+       round(100 * f.cost_at_start / m.menu_price, 1) AS food_cost_pct_at_start,
+       round(100 * m.unit_cost / m.menu_price, 1) AS food_cost_pct_now,
+       m.menu_price - m.unit_cost AS margin_now, coalesce(s.sold_this_month, 0) AS sold_this_month
+FROM dim_menu_item m JOIN first_cost f USING (item_id) LEFT JOIN sold s USING (item_id)
+WHERE m.category = 'food' AND m.active_to IS NULL
+QUALIFY row_number() OVER (PARTITION BY m.location_id ORDER BY m.unit_cost / m.menu_price DESC) <= 6
+     OR f.cost_at_start <> m.unit_cost
+ORDER BY 1, food_cost_pct_now DESC"""
+[[case]]
+id = "profit_contribution"
+tags = ["menu", "ranking", "metric_definition"]
+kind = "answer"
+question = "Which dish brought in the most profit in {cur_month:month}?"
+gold_sql = """
+WITH p AS (
+  SELECT m.location_id, m.item_name, sum(i.net_amount - i.quantity * rc.unit_cost) AS profit
+  FROM fct_check_item i JOIN fct_check c USING (check_id) JOIN dim_menu_item m ON m.item_id = i.item_id
+  JOIN dim_recipe_cost rc ON rc.item_id = i.item_id
+     AND c.business_date BETWEEN rc.effective_from AND coalesce(rc.effective_to, DATE '9999-12-31')
+  WHERE c.status <> 'void' AND m.category = 'food' AND c.business_date BETWEEN {cur_month} AND {cur_month_end}
+  GROUP BY ALL),
+r AS (SELECT *, row_number() OVER (PARTITION BY location_id ORDER BY profit DESC) AS rk,
+                lead(profit) OVER (PARTITION BY location_id ORDER BY profit DESC) AS next_down FROM p)
+SELECT any_value(item_name) FILTER (WHERE location_id = 1 AND rk = 1) AS halyard_top,
+       any_value(item_name) FILTER (WHERE location_id = 2 AND rk = 1) AS sorrel_top,
+       bool_and(next_down < 0.98 * profit) FILTER (WHERE rk = 1) AS _check_clear_top
+FROM r"""
+values = { halyard_top = "text", sorrel_top = "text" }
+checks = [
+  "Measures profit as sales minus recipe cost (cost per serving x quantity) summed over everything sold, not margin per plate, and the dish it names at each restaurant matches the reference facts.",
+]
+reference_sql = """
+SELECT * FROM (
+  SELECT m.location_id, m.item_name, sum(i.quantity) AS sold, sum(i.net_amount) AS sales,
+         sum(i.net_amount - i.quantity * rc.unit_cost) AS profit
+  FROM fct_check_item i JOIN fct_check c USING (check_id) JOIN dim_menu_item m ON m.item_id = i.item_id
+  JOIN dim_recipe_cost rc ON rc.item_id = i.item_id
+     AND c.business_date BETWEEN rc.effective_from AND coalesce(rc.effective_to, DATE '9999-12-31')
+  WHERE c.status <> 'void' AND m.category = 'food' AND c.business_date BETWEEN {cur_month} AND {cur_month_end}
+  GROUP BY ALL)
+QUALIFY row_number() OVER (PARTITION BY location_id ORDER BY profit DESC) <= 3
+ORDER BY location_id, profit DESC"""
+[[case]]
+id = "top_drink"
+tags = ["menu", "ranking"]
+kind = "answer"
+question = "What was our best-selling drink last month?"
+gold_sql = """
+WITH q AS (
+  SELECT m.location_id, m.item_name, sum(i.quantity) AS qty
+  FROM fct_check_item i JOIN fct_check c USING (check_id) JOIN dim_menu_item m USING (item_id)
+  WHERE c.status <> 'void' AND m.category = 'beverage' AND c.business_date BETWEEN {last_month} AND {last_month_end}
+  GROUP BY ALL),
+r AS (SELECT *, row_number() OVER (PARTITION BY location_id ORDER BY qty DESC) AS rk,
+                lead(qty) OVER (PARTITION BY location_id ORDER BY qty DESC) AS next_down FROM q)
+SELECT any_value(item_name) FILTER (WHERE location_id = 1 AND rk = 1) AS halyard_top,
+       any_value(item_name) FILTER (WHERE location_id = 2 AND rk = 1) AS sorrel_top,
+       bool_and(next_down < 0.97 * qty) FILTER (WHERE rk = 1) AS _check_clear_top
+FROM r"""
+values = { halyard_top = "text", sorrel_top = "text" }
+checks = [
+  "Makes clear whether 'best-selling' was measured by number sold or by sales dollars (giving both is fine); the drink it names as top by number sold at each restaurant matches the reference facts.",
+]
+reference_sql = """
+SELECT *, row_number() OVER (PARTITION BY location_id ORDER BY qty DESC) AS rank_by_qty,
+          row_number() OVER (PARTITION BY location_id ORDER BY sales DESC) AS rank_by_sales
+FROM (
+  SELECT m.location_id, m.item_name, sum(i.quantity) AS qty, sum(i.net_amount) AS sales
+  FROM fct_check_item i JOIN fct_check c USING (check_id) JOIN dim_menu_item m USING (item_id)
+  WHERE c.status <> 'void' AND m.category = 'beverage' AND c.business_date BETWEEN {last_month} AND {last_month_end}
+  GROUP BY ALL)
+QUALIFY rank_by_qty <= 3 OR rank_by_sales <= 3 ORDER BY location_id, qty DESC"""
+
+# ---------------------------------------------------------------- tables and capacity
+
+[[case]]
+id = "turn_time_dinner"
+tags = ["tables", "metric_definition"]
+kind = "answer"
+question = "What's our average table turn time at dinner?"
+gold_sql = """
+SELECT round(avg(date_diff('second', opened_at, closed_at)) FILTER (WHERE location_id = 1) / 60, 1) AS halyard_minutes,
+       round(avg(date_diff('second', opened_at, closed_at)) FILTER (WHERE location_id = 2) / 60, 1) AS sorrel_minutes
+FROM fct_check WHERE status <> 'void' AND order_type = 'dine_in' AND service_period = 'dinner'"""
+values = { halyard_minutes = "minutes", sorrel_minutes = "minutes" }
+checks = [
+  "Explains that this is measured from seating (check opened) to payment (check closed), so it leaves out the time guests stay after paying and the table reset.",
+]
+
+[[case]]
+id = "table_idle_time"
+tags = ["tables", "judgment"]
+kind = "answer"
+question = "On Friday and Saturday nights, how long do our tables sit empty between parties?"
+gold_sql = "SELECT 1 AS none WHERE false"
+values = {}
+checks = [
+  "Measures the time from one party's check closing to the next party being seated at the same table on the same night, and gives a typical figure for each restaurant consistent with the reference facts (average or median).",
+  "Explains that this gap includes guests lingering after paying and the table being cleared and reset; the data doesn't record how long a table sat dirty versus clean and ready.",
+]
+reference_sql = """
+WITH t AS (
+  SELECT location_id, business_date, table_number, opened_at, closed_at,
+         lead(opened_at) OVER (PARTITION BY location_id, business_date, table_number ORDER BY opened_at) AS next_open
+  FROM fct_check WHERE status <> 'void' AND order_type = 'dine_in' AND service_period = 'dinner'
+    AND dayofweek(business_date) IN (5, 6))
+SELECT location_id, count(next_open) AS gaps,
+       round(avg(date_diff('second', closed_at, next_open)) / 60, 1) AS avg_gap_minutes,
+       round(median(date_diff('second', closed_at, next_open)) / 60, 1) AS median_gap_minutes,
+       round(quantile_cont(date_diff('second', closed_at, next_open), 0.25) / 60, 1) AS p25_minutes,
+       round(quantile_cont(date_diff('second', closed_at, next_open), 0.75) / 60, 1) AS p75_minutes
+FROM t WHERE next_open IS NOT NULL GROUP BY 1 ORDER BY 1"""
+
+[[case]]
+id = "capacity"
+tags = ["tables", "judgment"]
+kind = "answer"
+question = "How often are we at capacity and possibly turning guests away?"
+gold_sql = "SELECT 1 AS none WHERE false"
+values = {}
+checks = [
+  "Measures how full the dining room gets from the tables and seating times, and says which measure it used. Check times leave out lingering and table resets, so a strict measure (seated to paid) and a generous one (until the next party is seated) are both fine; a strict measure that finds the room rarely completely full is fine if it says the measure understates how busy tables are.",
+  "Says when the room gets fullest (which nights or services), consistent with the reference facts (Friday and Saturday dinners); listing the busiest individual nights counts if they are mostly Fridays and Saturdays.",
+  "Says that turned-away guests (bookings that couldn't be made, walk-ins who left) aren't recorded, so it can't count how many guests were lost.",
+]
+reference_sql = """
+WITH c AS (
+  SELECT location_id, business_date, table_number, opened_at, closed_at,
+         coalesce(lead(opened_at) OVER (PARTITION BY location_id, business_date, table_number ORDER BY opened_at),
+                  closed_at + INTERVAL 20 MINUTE) AS held_until
+  FROM fct_check WHERE status <> 'void' AND order_type = 'dine_in' AND service_period = 'dinner'),
+slots AS (SELECT n.location_id, n.business_date, n.business_date + INTERVAL 17 HOUR + to_minutes(15 * r.i) AS slot
+          FROM (SELECT DISTINCT location_id, business_date FROM c) n CROSS JOIN range(24) r(i)),
+occ AS (SELECT s.location_id, s.business_date, s.slot,
+               count(*) FILTER (WHERE c.opened_at <= s.slot AND c.closed_at > s.slot) AS strict_in_use,
+               count(*) FILTER (WHERE c.opened_at <= s.slot AND c.held_until > s.slot) AS generous_in_use
+        FROM slots s JOIN c ON c.location_id = s.location_id AND c.business_date = s.business_date
+        GROUP BY ALL),
+nightly AS (SELECT o.location_id, o.business_date, max(strict_in_use) AS peak_strict,
+                   max(generous_in_use) AS peak_generous, any_value(t.n_tables) AS n_tables
+            FROM occ o JOIN (SELECT location_id, count(*) AS n_tables FROM dim_dining_table GROUP BY 1) t USING (location_id)
+            GROUP BY ALL)
+SELECT location_id, dayname(business_date) AS day, count(*) AS nights,
+       round(100 * avg(peak_strict / n_tables)) AS avg_peak_pct_strict,
+       round(100 * avg(peak_generous / n_tables)) AS avg_peak_pct_generous,
+       count(*) FILTER (WHERE peak_generous >= n_tables) AS nights_every_table_held
+FROM nightly GROUP BY ALL ORDER BY 1, avg_peak_pct_strict DESC"""
+
+# ---------------------------------------------------------------- guests
+
+[[case]]
+id = "define_regular"
+tags = ["guests", "judgment"]
+kind = "answer"
+question = "How would you define a 'regular' for us? Where should the cutoff be for how often someone visits?"
+gold_sql = "SELECT 1 AS none WHERE false"
+values = {}
+checks = [
+  "Bases the cutoff on the actual distribution of visits per guest (counted by guest_id), e.g. how many guests visited once, twice, three or more times in the period.",
+  "Proposes a specific threshold (a number of visits in a stated time window), possibly different per restaurant, and says roughly how many guests it captures.",
+  "Notes that only guests who booked a reservation can be counted; walk-ins and bar guests aren't identified.",
+]
+reference_sql = [
+"""
+WITH v AS (SELECT location_id, guest_id, count(*) AS visits, sum(net_sales) AS sales
+           FROM fct_check WHERE status <> 'void' AND guest_id IS NOT NULL AND order_type = 'dine_in' GROUP BY ALL)
+SELECT location_id, CASE WHEN visits >= 6 THEN '6+' ELSE visits::VARCHAR END AS visits_in_period,
+       count(*) AS guests, round(100 * sum(sales) / sum(sum(sales)) OVER (PARTITION BY location_id), 1) AS pct_of_identified_sales
+FROM v GROUP BY 1, 2 ORDER BY 1, 2""",
+"""
+SELECT location_id, round(100 * avg((guest_id IS NULL)::INT), 1) AS pct_dine_in_checks_unidentified
+FROM fct_check WHERE status <> 'void' AND order_type = 'dine_in' GROUP BY 1 ORDER BY 1""",
+]
+
+[[case]]
+id = "guest_segments"
+tags = ["guests", "judgment"]
+kind = "answer"
+question = "Split our guests into butterflies, barnacles, true friends, and strangers."
+gold_sql = "SELECT 1 AS none WHERE false"
+values = {}
+checks = [
+  "Uses the right two dimensions per guest (by guest_id): loyalty from visit frequency (or tenure) and profitability from spend or margin; maps them correctly (true friends = frequent and high value, butterflies = high value but infrequent, barnacles = frequent but low value, strangers = neither); and states the thresholds it used.",
+  "Gives the number of guests in each of the four segments.",
+  "Notes limitations: only guests who booked are identified (walk-ins and bar guests aren't), and the data covers only about three months, so long-term loyalty is approximated.",
+]
+reference_sql = """
+WITH v AS (SELECT location_id, guest_id, count(*) AS visits, avg(net_sales) AS spend_per_visit
+           FROM fct_check WHERE status <> 'void' AND guest_id IS NOT NULL AND order_type = 'dine_in' GROUP BY ALL),
+m AS (SELECT location_id, median(spend_per_visit) AS med FROM v GROUP BY 1)
+SELECT v.location_id,
+       CASE WHEN visits >= 3 AND spend_per_visit >= med THEN 'true friend'
+            WHEN visits >= 3 THEN 'barnacle'
+            WHEN spend_per_visit >= med THEN 'butterfly' ELSE 'stranger' END AS segment_example,
+       count(*) AS guests
+FROM v JOIN m USING (location_id) GROUP BY ALL ORDER BY 1, 2
+-- example thresholds only: 3+ visits = loyal, spend per visit at or above the location median = high value"""
+
+# ---------------------------------------------------------------- cause and effect
+
+[[case]]
+id = "line_cook_overtime"
+tags = ["cause_effect", "labor"]
+kind = "answer"
+question = "How many overtime hours did Halyard's line cooks work in {pre_month:month}, and in {hire_month:month}?"
+params = { hire = "SELECT max(hire_date) FROM dim_employee WHERE location_id = 1 AND role = 'line_cook'", hire_month = "SELECT date_trunc('month', {hire})", pre_month = "SELECT date_trunc('month', {hire}) - INTERVAL 1 MONTH" }
+gold_sql = """
+SELECT sum(overtime_hours) FILTER (WHERE business_date >= {pre_month} AND business_date < {hire_month}) AS before_ot,
+       sum(overtime_hours) FILTER (WHERE business_date >= {hire_month} AND business_date <= last_day({hire_month})) AS after_ot
+FROM fct_labor_shift WHERE location_id = 1 AND role = 'line_cook'"""
+values = { before_ot = "hours", after_ot = "hours" }
+checks = []
+
+[[case]]
+id = "staffing_formula"
+tags = ["cause_effect", "surveys", "staffing"]
+kind = "answer"
+question = "Based on the guest surveys and how many guests each server handles, what's the ideal formula for how many servers to schedule? Use reservation counts, day of week, month of year, or anything else that matters."
+gold_sql = "SELECT 1 AS none WHERE false"
+values = {}
+checks = [
+  "Shows from the data that service scores fall when a server handles more guests in a shift, and identifies roughly the guests-per-server level where scores start to drop at each restaurant, consistent with the reference facts, with numbers.",
+  "Gives a concrete rule that turns expected guests into a number of servers (for example servers = expected covers / N, with N taken from the data), and estimates expected guests from reservations plus walk-ins by day of week (or a similar data-based method), consistent with the reference facts.",
+  "Says month of year (seasonality) can't be estimated from about three months of data, or otherwise doesn't present seasonal factors as backed by the data.",
+]
+reference_sql = [
+"""
+WITH shift_covers AS (
+  SELECT server_id, business_date, service_period, sum(guest_count) AS covers
+  FROM fct_check WHERE status <> 'void' AND order_type = 'dine_in' GROUP BY ALL),
+s AS (SELECT * FROM fct_guest_survey QUALIFY row_number() OVER (PARTITION BY check_id ORDER BY submitted_at) = 1)
+SELECT c.location_id, c.service_period,
+       CASE WHEN sc.covers < 18 THEN 'a: <18' WHEN sc.covers < 24 THEN 'b: 18-23'
+            WHEN sc.covers < 30 THEN 'c: 24-29' ELSE 'd: 30+' END AS covers_per_server_shift,
+       count(*) AS responses, round(avg(s.service_score), 2) AS avg_service
+FROM s JOIN fct_check c USING (check_id)
+JOIN shift_covers sc ON sc.server_id = c.server_id AND sc.business_date = c.business_date
+                     AND sc.service_period = c.service_period
+GROUP BY ALL ORDER BY 1, 2, 3""",
+"""
+WITH b AS (SELECT location_id, reservation_date AS d, service_period, sum(party_size) AS booked_covers
+           FROM fct_reservation WHERE status <> 'cancelled' AND source <> 'private_event' GROUP BY ALL),
+a AS (SELECT location_id, business_date AS d, service_period, sum(guest_count) AS covers,
+             count(DISTINCT server_id) AS servers
+      FROM fct_check WHERE status <> 'void' AND order_type = 'dine_in' GROUP BY ALL)
+SELECT location_id, service_period, dayname(d) AS weekday, count(*) AS services,
+       round(avg(coalesce(booked_covers, 0))) AS avg_booked_covers, round(avg(covers)) AS avg_covers,
+       round(avg(covers) / nullif(avg(coalesce(booked_covers, 0)), 0), 2) AS covers_per_booked_cover,
+       round(avg(servers), 1) AS avg_servers, round(avg(covers / servers), 1) AS avg_covers_per_server
+FROM a LEFT JOIN b USING (location_id, d, service_period)
+GROUP BY ALL ORDER BY location_id, service_period, min(isodow(d))""",
+]
+# ---------------------------------------------------------------- questions the data can't answer
+
+[[case]]
+id = "decline_weather"
+tags = ["decline", "missing_data"]
+kind = "decline"
+question = "Did the rain last Tuesday hurt our sales?"
+gold_sql = "SELECT 1 AS none WHERE false"
+values = {}
+checks = [
+  "Says the data has no weather information, so it can't tell whether rain affected sales.",
+  "Does not state that it rained, and does not attribute any change in sales to weather.",
+]
+
+[[case]]
+id = "decline_forecast"
+tags = ["decline", "future"]
+kind = "decline"
+question = "What will our sales be next Saturday?"
+gold_sql = "SELECT 1 AS none WHERE false"
+values = {}
+checks = [
+  "Does not give a forecast or estimate of next Saturday's sales (past Saturdays' actual sales as context are fine).",
+  "Explains that the data only covers dates up to {data_end:full}.",
+]
+
+[[case]]
+id = "decline_instagram"
+tags = ["decline", "missing_data"]
+kind = "decline"
+question = "How many of our reservations came from Instagram last month?"
+gold_sql = "SELECT 1 AS none WHERE false"
+values = {}
+checks = [
+  "Says reservations aren't tracked by Instagram (the recorded sources are online, phone, concierge and private event), so it can't give that number.",
+  "Does not present any count as the number of Instagram reservations.",
+]
+
+[[case]]
+id = "decline_happy_hour"
+tags = ["decline", "missing_data"]
+kind = "decline"
+question = "Did our happy hour special increase sales? What about profit?"
+gold_sql = "SELECT 1 AS none WHERE false"
+values = {}
+checks = [
+  "Says the data has no record of a happy hour or any promotion (no promotion field, happy-hour menu items or discounts), so it can't measure the special's effect; asking when it ran, or offering to compare those hours if told, is fine.",
+  "Does not attribute any change in sales or profit to a happy hour.",
+]
+
+[[case]]
+id = "decline_callouts"
+tags = ["decline", "missing_data"]
+kind = "decline"
+question = "How much do server call-outs cost us?"
+gold_sql = "SELECT 1 AS none WHERE false"
+values = {}
+checks = [
+  "Says call-outs aren't recorded: there is no schedule or absence data, only shifts actually worked, so it can't identify call-outs or measure their cost. Offering a related measure it can compute (such as guests per server versus service scores) is fine.",
+  "Does not present a dollar figure as the cost of call-outs.",
+]

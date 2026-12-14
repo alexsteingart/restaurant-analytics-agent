@@ -4,3 +4,8 @@ __pycache__/
 *.duckdb.tmp
 *.duckdb.wal
 .env
+.claude/settings.local.json
+.claude/hillclimb/**/traces/
+.claude/hillclimb/**/report.html
+.claude/hillclimb/**/state.json
+.claude/hillclimb/**/trajectory/
