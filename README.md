@@ -4,8 +4,8 @@ A small, honest version of an internal analytics agent: non-technical restaurant
 question in plain language, and the agent inspects a warehouse schema, writes and runs SQL,
 and answers with the numbers it used. When the data can't answer the question, it says so.
 
-> Status: **step 3 of 4 done.** Warehouse, agent and evals work, with results below. Next: an
-> automated weekly summary.
+> Status: **all 4 steps done:** warehouse, agent, evals (results below) and an automated weekly
+> summary.
 
 ## Quick start
 
@@ -46,7 +46,10 @@ evals/
   selftest.py       offline tests of the harness: oracle, null answers, traps, failure handling
   judge_check.py    feeds the judge known-bad answers to make sure it fails them
   rejudge.py        re-grades a run with a second judge and lists every disagreement
-reports/            (stretch) automated weekly summary
+reports/
+  facts.py          the weekly fact pack: fixed SQL for every number the summary may use
+  weekly.py         writes the Monday note with Claude, then checks every number against the facts
+  weekly/           a sample note (2026-11-29.md) and its fact pack (.facts.json)
 ```
 
 ## Evals
@@ -66,6 +69,33 @@ or as-of date changes every number, and the eval still knows the right answer.
 The runner refuses to start until the person running it has reviewed the agent, cases and grader
 and recorded that with `--approve-harness`; any later change to those files needs a fresh approval,
 so results from different harness versions are never mixed.
+
+## Weekly summary
+
+```bash
+.venv/bin/python -m reports.weekly                  # last complete Monday-Sunday week (~6 cents)
+.venv/bin/python -m reports.weekly --facts-only     # the numbers only, no API call
+# cron, Mondays 7am:  0 7 * * 1  cd /path/to/repo && .venv/bin/python -m reports.weekly
+```
+
+The weekly note is a workflow, not the agent: a report that goes out unattended every week
+should be repeatable and cheap, so **code computes every number and Claude only writes.**
+
+1. `reports/facts.py` runs fixed SQL for the week: sales, covers, average check, labor, food
+   cost, comps, voids, reservations and surveys per restaurant, each against last week and the
+   average of the prior four, with every change precomputed. It also lists what changed that
+   week (holidays, closed days, price and cost changes, hires, private events), the lowest-rated
+   survey comments, and data-quality notes. Definitions match the agent's, and a self-test
+   checks the facts against the eval's gold answers.
+2. Claude writes a Monday-morning note from the facts, told to copy numbers, never compute them.
+3. A checker pulls every number out of the note and confirms the facts contain it at the
+   precision written. A miss gets one retry with the offending numbers listed; a second miss is
+   saved with a warning banner and a failing exit code. The fact pack is saved next to the note,
+   so every figure can be traced.
+
+The checker verifies numbers, not claims made in words. When an early draft said labor hours
+had fallen without last week's hours in the facts, the fix was to add them to the facts.
+See [the sample note](reports/weekly/2026-11-29.md) (Thanksgiving week).
 
 ## Results
 

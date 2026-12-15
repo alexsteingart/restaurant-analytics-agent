@@ -124,6 +124,36 @@ def main() -> int:
             expect(not rows(d) and len(errs) == 1 and errs[0]["failure_class"] == cls,
                    f"{label} -> errors.jsonl with failure_class={cls} (got {[e['failure_class'] for e in errs]})")
 
+    print("weekly summary: facts agree with the eval's gold answers; the number check works")
+    from datetime import timedelta
+    from reports.facts import build, default_week_end
+    from reports.weekly import allowed_numbers, unsupported_numbers
+    facts = build(connect())
+    by_id = {c.id: c for c in cases}
+    gold_covers = int(by_id["covers_sorrel_last_week"].gold["covers"])
+    expect(facts["locations"]["Sorrel Trattoria"]["covers"]["this_week"] == gold_covers,
+           f"Sorrel covers last week = eval gold ({gold_covers})")
+    if "thanksgiving_week" in by_id and str(by_id["thanksgiving_week"].dates.get("tg_week")) == facts["week"]["start"]:
+        g = by_id["thanksgiving_week"].gold
+        expect(abs(facts["locations"]["Halyard"]["sales"]["this_week"] - float(g["halyard_tg_week"])) < 0.01
+               and abs(facts["locations"]["Halyard"]["sales"]["prior_week"] - float(g["halyard_prior"])) < 0.01,
+               "Halyard sales this week and last week = eval gold for Thanksgiving week")
+    A = allowed_numbers(facts)
+    h = facts["locations"]["Halyard"]
+    figures = [f"${h['sales']['this_week']:,.0f}", f"{abs(h['sales']['change_vs_prior_pct']):.1f}%",
+               f"${h['average_check_per_cover']['this_week']:,.2f}", f"{h['labor_pct_of_sales']['this_week']:.1f}%"]
+    note = f"Week of {facts['week']['label']}: Halyard sales " + ", ".join(figures) + "."
+    expect(not unsupported_numbers(note, A), f"a note built from the facts passes ({note})")
+    altered = [f"${h['sales']['this_week'] + 250:,.0f}", f"{abs(h['sales']['change_vs_prior_pct']) + 0.4:.1f}%",
+               f"${h['sales']['this_week'] / 1000:.0f}k"]
+    caught = [x for x in altered if unsupported_numbers(f"Sales {x}.", A)]
+    expect(len(caught) == len(altered), f"altered numbers are flagged ({len(caught)}/{len(altered)}: {altered})")
+    try:
+        build(connect(), default_week_end(connect()) - timedelta(days=1))
+        expect(False, "a week ending on a non-Sunday is rejected")
+    except ValueError:
+        expect(True, "a week ending on a non-Sunday is rejected")
+
     print(f"\n{'ALL SELF-TESTS PASSED' if not failures else f'{len(failures)} SELF-TEST(S) FAILED'}")
     return 1 if failures else 0
 
