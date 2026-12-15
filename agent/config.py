@@ -10,7 +10,7 @@ DB_PATH = ROOT / "warehouse" / "restaurant.duckdb"
 MODEL = "claude-opus-5-5"
 EFFORT = "medium"        # Opus 5.5's default, set explicitly; the evals decide whether to change it
 MAX_TOKENS = 16000       # per model response; non-streaming stays well under SDK timeouts
-MAX_TURNS = 12           # model calls per question before the agent gives up
+MAX_TURNS = 20           # model calls per question before giving up (typical 4-5; the staffing analysis hit 12)
 
 # Opus 5.5 list prices, USD per million tokens (cache write = 1.25x input).
 PRICE = {"input": 4.00, "output": 20.00, "cache_read": 0.20, "cache_write": 5.00}
