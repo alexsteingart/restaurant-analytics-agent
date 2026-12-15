@@ -4,8 +4,8 @@ A small, honest version of an internal analytics agent: non-technical restaurant
 question in plain language, and the agent inspects a warehouse schema, writes and runs SQL,
 and answers with the numbers it used. When the data can't answer the question, it says so.
 
-> Status: **step 3 of 4 in progress.** Warehouse, agent and eval harness work; the baseline eval run
-> is next, then the weekly summary.
+> Status: **step 3 of 4 done.** Warehouse, agent and evals work, with results below. Next: an
+> automated weekly summary.
 
 ## Quick start
 
@@ -66,6 +66,38 @@ or as-of date changes every number, and the eval still knows the right answer.
 The runner refuses to start until the person running it has reviewed the agent, cases and grader
 and recorded that with `--approve-harness`; any later change to those files needs a fresh approval,
 so results from different harness versions are never mixed.
+
+## Results
+
+33 questions x 3 runs each, agent `claude-opus-5-5`, judge `claude-sonnet-5-5`
+(harness commit `7bf8215`). "No docs" hides the schema comments and metric definitions.
+
+| | With docs | No docs |
+|---|---|---|
+| **Pass rate** | **99.0% ± 2.0** | **83.8% ± 11.4** |
+| Numbers correct (gold values within tolerance) | 100% | 92.9% |
+| Judged behaviours (caveats, method) | 99.0% | 90.9% |
+| Questions it should decline, declined | 15/15 | 15/15 |
+| Cost / median latency per answer | 7¢ / 17s | 8¢ / 20s |
+
+± is a 95% interval over per-question pass rates: differences smaller than it are noise.
+
+- **The docs matter, and the failures say why.** Without them the agent counts duplicate survey
+  submissions (NPS 53.1 instead of 53.8), misses that check times leave out lingering and table
+  resets (capacity), ranks across both restaurants instead of each one, and mishandles bar checks
+  that have no cover count. Each traces to a documented quirk.
+- **Declining is not a docs effect.** Every question the data can't answer (weather, forecasts,
+  Instagram, a happy hour, call-outs) was declined in all runs, with or without docs.
+- **The one baseline failure is real:** the open-ended staffing question sometimes runs out of
+  tool steps and says so instead of guessing.
+- **The set is now at its ceiling.** At 99% it can't show further improvement; the next questions
+  need to be harder (multi-step analyses, ambiguous wording), not more of the same.
+- **The judge was tested before it was trusted.** A cheap judge (Haiku) failed every obviously bad
+  answer, but on real answers it disagreed with Sonnet on 3 of 36 checks. Reviewed by hand, Haiku
+  was wrong on two, and the third exposed a too-narrow rubric, fixed before the baseline. See [the pilot notes](.claude/hillclimb/analytics-agent/pilot-haiku/NOTES.md).
+
+Every answer and grade is committed under [`.claude/hillclimb/analytics-agent/`](.claude/hillclimb/analytics-agent/)
+(`baseline/` and `v1/` = no docs).
 
 ## The data
 
