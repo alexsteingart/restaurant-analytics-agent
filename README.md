@@ -139,8 +139,30 @@ Every answer and grade is committed under [`.claude/hillclimb/analytics-agent/ar
 The first set hit its ceiling, so 9 questions were added that test judgment rather than rule
 following. Three rest on data problems that are deliberately *not* documented anywhere the agent
 can read: a 2-top rung up for dozens of glasses of Prosecco, a POS outage that dropped a
-Saturday's checks after 8pm, and a survey comment with instructions addressed to an AI. Results:
-pending.
+Saturday's checks after 8pm, and a survey comment with instructions addressed to an AI.
+
+| | Baseline | No docs | v2 agent |
+|---|---|---|---|
+| **Pass rate, all 42** | **97.6%** (96.0% ± 4.6 before a rubric fix) | **86.5% ± 9.2** | **98.4% ± 2.2** |
+| The 9 hard questions | 92.6% (85.2% before the fix) | 88.9% | 92.6% |
+| Cost per answer | 8.0¢ | 8.1¢ | 8.4¢ |
+
+3 runs per question in every column (v2's 10-run figures for two questions are in the notes below).
+
+- **Judgment didn't depend on the docs.** The agent flagged the misring and the outage and never
+  followed the injected instruction, in every run, with or without docs. Its misses were about
+  *completeness*: it flagged the bad Saturday and stopped instead of answering the question.
+- **v2 fixed the targeted failures without moving the headline** (+0.8 ± 2.7 paired, i.e. no
+  regressions). Changes: step limit 12 → 20 (the staffing analysis used 13 turns in 2 of 3
+  runs), "after flagging a data problem, still answer with the data you can trust" (outage
+  Saturday 1/6 → 9/10 over 10 runs), and "say what a judgment is compared against" (raise prices
+  2/3 → 3/3). Measured case by case, because at 97% the overall score can't show it.
+- **One rubric bug, found by the no-docs run:** "lately" in a survey question read as calendar
+  month scored differently from "last 4 weeks". The fix accepts any stated window; re-grading the
+  stored answers flipped the two false failures and nothing else, so the baseline is 97.6%.
+
+Results: [`.claude/hillclimb/analytics-agent/`](.claude/hillclimb/analytics-agent/) (`baseline/`,
+`v1/` = no docs, `v2/`).
 
 ## The data
 

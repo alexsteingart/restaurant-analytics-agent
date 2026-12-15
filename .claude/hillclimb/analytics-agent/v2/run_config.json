@@ -1,0 +1,7 @@
+{
+  "model": "claude-opus-5-5",
+  "effort": "medium",
+  "with_docs": true,
+  "judge_model": "claude-sonnet-5-5",
+  "harness_sha": "4b59cc629601"
+}
