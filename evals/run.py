@@ -393,8 +393,10 @@ def main(argv=None) -> int:
     check_harness(state_path, state, args.approve_harness)
 
     # A variant's settings are fixed when it starts; resuming with different ones would mix runs.
+    # The harness version is part of the settings: resuming a variant after the cases or grader
+    # changed would silently keep answers graded under the old version.
     settings = {"model": args.model, "effort": args.effort, "with_docs": not args.no_docs,
-                "judge_model": args.judge_model}
+                "judge_model": args.judge_model, "harness_sha": harness_sha(state)[0][:12]}
     vdir.mkdir(parents=True, exist_ok=True)
     cfg_path = vdir / "run_config.json"
     if cfg_path.exists() and json.loads(cfg_path.read_text()) != settings:

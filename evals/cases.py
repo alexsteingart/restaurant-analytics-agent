@@ -38,6 +38,8 @@ class Case:
     trap_sql: str | None = None
     reference_sql: str | list[str] | None = None
     params: dict[str, str] = field(default_factory=dict)
+    # near-miss answers the judge must fail (label -> text), used by evals.judge_check
+    bad_answers: dict[str, str] = field(default_factory=dict)
     # filled by compute():
     dates: dict = field(default_factory=dict)
     gold: dict = field(default_factory=dict)
@@ -108,6 +110,8 @@ def render(template: str, dates: dict, mode: str) -> str:
         d = dates[name]
         if d is None:
             raise LookupError(name)
+        if not isinstance(d, date):   # a text param (e.g. a word chosen from the data)
+            return f"'{d}'" if mode == "sql" else str(d)
         if mode == "sql":
             return f"DATE '{d.isoformat()}'"
         return TEXT_FORMATS[fmt or "long"](d)
@@ -142,6 +146,7 @@ def compute(cases: list[Case], con=None) -> list[Case]:
                 dates[name] = _as_date(con.sql(render(sql, dates, "sql")).fetchall()[0][0])
             c.question = render(c.question, dates, "text")
             c.checks = [render(chk, dates, "text") for chk in c.checks]
+            c.bad_answers = {k: render(v, dates, "text") for k, v in c.bad_answers.items()}
             c.gold_sql = render(c.gold_sql, dates, "sql")
             c.trap_sql = render(c.trap_sql, dates, "sql") if c.trap_sql else None
             refs = [c.reference_sql] if isinstance(c.reference_sql, str) else (c.reference_sql or [])

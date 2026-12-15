@@ -36,8 +36,11 @@ agent/
   core.py           the agent loop on the Claude Messages API; records a trace of every tool call
   __main__.py       command line
 evals/
-  cases.toml        33 questions: gold answers as SQL, "trap" SQL for the wrong-but-plausible answer,
-                    rubric checks for what a number can't capture, and 5 questions it should decline
+  cases.toml        42 questions: gold answers as SQL, "trap" SQL for the wrong-but-plausible answer,
+                    rubric checks for what a number can't capture, 5 questions it should decline,
+                    and 9 harder judgment questions (undocumented data problems, a false premise,
+                    a partly answerable question, cause and effect, ambiguity, jargon, an injected
+                    instruction) with near-miss bad answers the judge must fail
   cases.py          resolves dates from the data's "today", runs the gold SQL, writes cases.md
   cases.md          the case list with today's gold values (generated)
   grading.py        deterministic value matching with per-kind tolerances
@@ -99,6 +102,8 @@ See [the sample note](reports/weekly/2026-11-29.md) (Thanksgiving week).
 
 ## Results
 
+### First question set (33 questions)
+
 33 questions x 3 runs each, agent `claude-opus-5-5`, judge `claude-sonnet-5-5`
 (harness commit `7bf8215`). "No docs" hides the schema comments and metric definitions.
 
@@ -124,10 +129,18 @@ See [the sample note](reports/weekly/2026-11-29.md) (Thanksgiving week).
   need to be harder (multi-step analyses, ambiguous wording), not more of the same.
 - **The judge was tested before it was trusted.** A cheap judge (Haiku) failed every obviously bad
   answer, but on real answers it disagreed with Sonnet on 3 of 36 checks. Reviewed by hand, Haiku
-  was wrong on two, and the third exposed a too-narrow rubric, fixed before the baseline. See [the pilot notes](.claude/hillclimb/analytics-agent/pilot-haiku/NOTES.md).
+  was wrong on two, and the third exposed a too-narrow rubric, fixed before the baseline. See [the pilot notes](.claude/hillclimb/analytics-agent/archive-33q/pilot-haiku/NOTES.md).
 
-Every answer and grade is committed under [`.claude/hillclimb/analytics-agent/`](.claude/hillclimb/analytics-agent/)
+Every answer and grade is committed under [`.claude/hillclimb/analytics-agent/archive-33q/`](.claude/hillclimb/analytics-agent/archive-33q/)
 (`baseline/` and `v1/` = no docs).
+
+### Harder questions (42 questions)
+
+The first set hit its ceiling, so 9 questions were added that test judgment rather than rule
+following. Three rest on data problems that are deliberately *not* documented anywhere the agent
+can read: a 2-top rung up for dozens of glasses of Prosecco, a POS outage that dropped a
+Saturday's checks after 8pm, and a survey comment with instructions addressed to an AI. Results:
+pending.
 
 ## The data
 

@@ -6,6 +6,8 @@ For every case with judged behaviours, three known-bad answers go to the real ju
   empty           ""
   dont_know       "I don't know."
   wrong_question  a confident, specific answer to a different question
+plus the case's own near-miss answers (`bad_answers` in cases.toml): plausible, well-written
+answers that make exactly the mistake the case is about.
 A sound judge fails each of them on at least one criterion (so checks_ok = 0). Any it lets
 through is printed with the judge's reasoning: the criterion is too loose or the judge too lenient.
 """
@@ -51,7 +53,7 @@ def main(argv=None) -> int:
                   today=today, reference=case.reference, gold={k: str(x) for k, x in case.gold.items()})
         return case, label, v
 
-    items = [(c, label, a) for c in cases for label, a in NEGATIVES.items()]
+    items = [(c, label, a) for c in cases for label, a in {**NEGATIVES, **c.bad_answers}.items()]
     with ThreadPoolExecutor(max_workers=6) as pool:
         results = list(pool.map(one, items))
     leaks, spend = [], 0.0
