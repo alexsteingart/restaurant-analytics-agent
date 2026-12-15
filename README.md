@@ -164,6 +164,29 @@ Saturday's checks after 8pm, and a survey comment with instructions addressed to
 Results: [`.claude/hillclimb/analytics-agent/`](.claude/hillclimb/analytics-agent/) (`baseline/`,
 `v1/` = no docs, `v2/`).
 
+## Cost
+
+Measured from token usage on the 126 graded answers of the question-set-2 baseline, at list
+prices (agent `claude-opus-5-5`):
+
+| | Per answer |
+|---|---|
+| Typical question (median) | 6.5¢ |
+| Average | 7.5¢ |
+| 90% of questions under | 12.6¢ |
+| Simple lookups and declines | about 3¢ |
+| Heaviest analyses (staffing formula, which prices to raise) | 19-26¢ |
+| Weekly summary (one call) | about 7¢ |
+
+At 20 staff questions a day that is roughly $45 a month (about $225 at 100 a day), plus about
+$0.30 a month for the weekly note. Cost follows how much work a question needs: every extra
+query step resends the conversation so far. If cost mattered, simple lookups could be routed to
+a cheaper model, with this eval deciding whether quality holds.
+
+Building the evals cost about $52 in API calls: five full runs at $7-12 each (two question
+sets with and without docs, then the v2 agent), a $2 judge pilot, and about $2 of checks and
+re-grades.
+
 ## The data
 
 Two fictional restaurants over three months; by default Sept 1 - Nov 29, 2026, with "today" at
